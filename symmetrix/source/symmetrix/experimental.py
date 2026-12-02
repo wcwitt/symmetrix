@@ -35,21 +35,33 @@ class MACEFoundation(BaseCalculator):
         BaseCalculator.__init__(self)
         self.evaluator = Evaluator(str(model_file), device, dtype, skin)
         self.electric_field = electric_field
+        self._last_field = None
 
     def get_spin_polarized(self):
         return False
+
+    def _field(self, atoms):
+        field = self.electric_field
+        if field is None:
+            field = atoms.info.get("electric_field")
+        return (
+            np.zeros(3) if field is None else np.asarray(field, dtype=float).reshape(3)
+        )
+
+    def check_state(self, atoms, tol=1e-15):
+        # the cached results are also stale when only the field changed
+        changes = BaseCalculator.check_state(self, atoms, tol)
+        if not changes and not np.array_equal(self._field(atoms), self._last_field):
+            changes = ["electric_field"]
+        return changes
 
     def calculate(self, atoms=None, properties=["energy"], system_changes=all_changes):
         if atoms is not None:
             self.atoms = atoms.copy()
         a = self.atoms
-        field = self.electric_field
-        if field is None:
-            field = a.info.get("electric_field")
-        field = (
-            np.zeros(3) if field is None else np.asarray(field, dtype=float).reshape(3)
-        )
+        field = self._field(a)
         self.evaluator.set_electric_field(field)
+        self._last_field = field
         energy, forces, virial, energies = self.evaluator.compute(
             a.positions, a.numbers, a.cell.array, a.pbc, "energies" in properties
         )
