@@ -506,10 +506,15 @@ template <class Sh> constexpr int next_term(int q) {
     return -1;
 }
 
+#ifdef SYMMETRIX_MACE_PRESETS  // the shapes to build for instead, e.g. Shape<64, 1>, Shape<192, 2>
+using Presets = std::tuple<SYMMETRIX_MACE_PRESETS>;
+constexpr const char* preset_names = "those of SYMMETRIX_MACE_PRESETS";
+#else
 using Presets = std::tuple<Shape<96, 0>, Shape<128, 0>, Shape<128, 1>, Shape<224, 2>, Shape<256, 1>,
                            Shape<128, 1, 512, true>>;
 constexpr const char* preset_names = "96/0 (MACE-OFF small), 128/0 (small), 128/1 (medium), 224/2 (MACE-OFF large), "
                                      "256/1 (MACE-MP-0 large), 128/1 with 512 node channels (MACE-MH-1)";
+#endif
 
 template <class F> bool with_preset(int C, int L_max, int CN, F&& f) {
     return std::apply([&](auto... s) {

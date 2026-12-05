@@ -104,3 +104,32 @@ def test_list_reuse(omat_small, device):
         b = a.copy()
         b.calc = calculator(omat_small[1], device, "float32")
         assert np.abs(a.get_forces() - b.get_forces()).max() < 1e-3
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_custom_shape(tmp_path, device):
+    """A shape that is not a preset: needs a build with SYMMETRIX_MACE_PRESETS="64,1"."""
+    if MACECalculator is None:
+        pytest.skip("mace-torch is not available")
+    import torch
+    from test_mace_architectures import SPECIES, build_model
+
+    torch.save(build_model(3, "64x0e+64x1o", 3, False), tmp_path / "model.pt")
+    data = extract_mace_data(str(tmp_path / "model.pt"), SPECIES)
+    (tmp_path / "model.json").write_text(json.dumps(data))
+    try:
+        calc = calculator(str(tmp_path / "model.json"), device, "float64")
+    except RuntimeError as e:
+        if "is not of a preset shape" in str(e):
+            pytest.skip(str(e))
+        raise
+    a = structures()["bulk"]
+    b = a.copy()
+    a.calc = calc
+    b.calc = MACECalculator(
+        model_paths=str(tmp_path / "model.pt"), default_dtype="float64"
+    )
+    assert a.get_potential_energy() / len(a) == pytest.approx(
+        b.get_potential_energy() / len(b), abs=1e-5
+    )
+    assert np.abs(a.get_forces() - b.get_forces()).max() < 1e-3

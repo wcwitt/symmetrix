@@ -1638,6 +1638,8 @@ void MACEFoundationCuda<Precision, mixed>::load(const std::string& filename, con
     int width[4] = {};
     if (js.at("l_max") != 3 or not with_preset(C, L_max, CN, [&](auto s) {
                 using Sh = decltype(s);
+                // whole warps per block; k_Phi1 stages C edges in 48 KiB of shared memory in double precision
+                static_assert(Sh::C % 32 == 0 and Sh::C <= 256 and Sh::CN % 32 == 0 and Sh::CN <= 1024);
                 {
                     const auto l = js.at("Phi1_l").get<std::vector<int>>();
                     const auto spec = js.at("Phi1_spec").get<std::vector<std::array<int, 3>>>();
