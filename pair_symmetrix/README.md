@@ -64,6 +64,8 @@ The default 256 spline points have proven sufficient for most observables. For v
   `channels,L_max[,node channels]`: e.g. `-D SYMMETRIX_MACE_PRESETS="64,1;192,2"`. The channel counts must be multiples
   of 32, at most 256 channels on GPUs, and `L_max` at most 2; the spherical harmonics, the correlation order and the
   readout stay those of the foundation models (`l_max` 3, 3, 16 hidden scalars).
+  On GPUs, a shape `channels,L_max,node channels,false,L_out` keeps the features up to `L_out` (at most `L_max`) in
+  the second layer, for models whose last layer is equivariant; the energy still comes from the scalars.
 * Extract them with `symmetrix_extract_mace` as usual (`--head omat_pbe` for MACE-MH-0 and MACE-MH-1).
 * `--r-min` sets the smallest separation the splines cover (default 0.5 A).
 * `float32-mixed` stores part of the second-layer splines in fp16 and runs its GEMMs on fp16 tensor cores with one scale

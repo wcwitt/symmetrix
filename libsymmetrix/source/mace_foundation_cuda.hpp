@@ -113,6 +113,7 @@ int num_channels;
 int num_channels_node;
 double r_cut;
 int L_max, num_LM;
+int L_out = 0, num_LO = 1;
 int num_lme;
 bool gated, ordered;
 std::vector<int> atomic_numbers;
@@ -614,11 +615,11 @@ __global__ void __launch_bounds__(2*NB, (NB == 32 ? 12 : NB == 96 ? 5 : 8)*4/siz
     }
 }
 
-template <class Sh, int LAYER> using MTables = std::conditional_t<LAYER == 0, Sh, Tables<0>>;
+template <class Sh, int LAYER> using MTables = std::conditional_t<LAYER == 0, Sh, Tables<Sh::L_out>>;
 template <class Sh, int LAYER, class real> __global__ void __launch_bounds__(Sh::CN) k_M(Model<real> M, Graph<real> G) {
     using T = MTables<Sh, LAYER>;
     constexpr int C = Sh::CN;
-    constexpr int NO = LAYER == 0 ? Sh::num_LM : 1;
+    constexpr int NO = LAYER == 0 ? Sh::num_LM : Sh::num_LO;
     const int n = blockIdx.x;
     const int k = threadIdx.x;
     const real inv = Sh::gated ? 1.f : 1/(LAYER == 0 ? G.s0 : G.s1)[n];
@@ -630,7 +631,7 @@ template <class Sh, int LAYER, class real> __global__ void __launch_bounds__(Sh:
     for (int e = 0; e < T::num_m; ++e) w[e] = tree[((long)G.elem[n]*T::num_m + e)*C + k];
     tree_eval<T>(w, v, out);
     if constexpr (LAYER == 1) {
-        G.M1[(long)n*C + k] = out[0];
+        for (int LM = 0; LM < NO; ++LM) G.M1[row(LM, n, G.N)*C + k] = out[LM];
         return;
     }
     float m = 0;
@@ -645,7 +646,7 @@ template <class Sh, int LAYER, class real>
 __global__ void __launch_bounds__(Sh::CN) k_M_reverse(Model<real> M, Graph<real> G) {
     using T = MTables<Sh, LAYER>;
     constexpr int C = Sh::CN;
-    constexpr int NO = LAYER == 0 ? Sh::num_LM : 1;
+    constexpr int NO = LAYER == 0 ? Sh::num_LM : Sh::num_LO;
     __shared__ real part[C/32];
     const int n = blockIdx.x;
     const int k = threadIdx.x;
@@ -658,9 +659,9 @@ __global__ void __launch_bounds__(Sh::CN) k_M_reverse(Model<real> M, Graph<real>
     for (int e = 0; e < T::num_m; ++e) w[e] = tree[((long)G.elem[n]*T::num_m + e)*C + k];
     if constexpr (LAYER == 0) {
         for (int LM = 0; LM < NO; ++LM) g[LM] = G.M0_adj[row(LM, n, G.N)*C + k];
-        g[0] += G.M0s_adj[(long)n*C + k];
+        for (int LM = 0; LM < Sh::num_LO; ++LM) g[LM] += G.M0s_adj[row(LM, n, G.N)*C + k];
     } else {
-        g[0] = G.M1_adj[(long)n*C + k];
+        for (int LM = 0; LM < NO; ++LM) g[LM] = G.M1_adj[row(LM, n, G.N)*C + k];
     }
     tree_eval<T>(w, v, out);
     tree_adjoint<T>(w, v, g, adjx);
@@ -836,6 +837,8 @@ template <class Sh, class real> __global__ void __launch_bounds__(Sh::CN) k_read
     }
     G.M0s_adj[(long)n*C + k] = aH;
     G.M1_adj[(long)n*C + k] = aM;
+    // the readouts use the scalars only
+    for (int LM = 1; LM < Sh::num_LO; ++LM) G.M0s_adj[row(LM, n, G.N)*C + k] = G.M1_adj[row(LM, n, G.N)*C + k] = 0;
 }
 
 template <class Sh> __device__ __forceinline__ long a_index(int r, int n, int N) {
@@ -1303,9 +1306,9 @@ void MACEFoundationCuda<Precision, mixed>::reserve(long E)
         B1.reserve(nn*(4 + num_LM - 1)*CN);
         B1_adj.reserve(nn*(4 + num_LM - 1)*CN);
     }
-    M0s_adj.reserve(nn*CN);
-    M1.reserve(nn*CN);
-    M1_adj.reserve(nn*CN);
+    M0s_adj.reserve(nn*num_LO*CN);
+    M1.reserve(nn*num_LO*CN);
+    M1_adj.reserve(nn*num_LO*CN);
     s0.reserve(nn);
     dot0.reserve(nn);
     s1.reserve(nn);
@@ -1627,6 +1630,10 @@ void MACEFoundationCuda<Precision, mixed>::load(const std::string& filename, con
     num_channels = js.at("num_channels");
     L_max = js.at("L_max");
     num_LM = (L_max + 1)*(L_max + 1);
+    // the second-layer product keeps L <= L_out (0 unless the last layer of the model has equivariant features)
+    num_LO = 1;
+    for (const auto& m : js.at("M1_spec").get<std::vector<std::array<int, 3>>>()) num_LO = std::max(num_LO, m[0] + m[2]);
+    L_out = int(std::sqrt(num_LO)) - 1;
     r_cut = js.at("r_cut");
     atomic_numbers = js.at("atomic_numbers").get<std::vector<int>>();
     num_channels_node = js.contains("num_channels_node") ? js.at("num_channels_node").get<int>() : num_channels;
@@ -1639,7 +1646,8 @@ void MACEFoundationCuda<Precision, mixed>::load(const std::string& filename, con
     if (js.at("l_max") != 3 or not with_preset(C, L_max, CN, [&](auto s) {
                 using Sh = decltype(s);
                 // whole warps per block; k_Phi1 stages C edges in 48 KiB of shared memory in double precision
-                static_assert(Sh::C % 32 == 0 and Sh::C <= 256 and Sh::CN % 32 == 0 and Sh::CN <= 1024);
+                static_assert(Sh::C % 32 == 0 and Sh::C <= 256 and Sh::CN % 32 == 0 and Sh::CN <= 1024
+                              and Sh::L_out <= Sh::L_max);
                 {
                     const auto l = js.at("Phi1_l").get<std::vector<int>>();
                     const auto spec = js.at("Phi1_spec").get<std::vector<std::array<int, 3>>>();
@@ -1666,7 +1674,7 @@ void MACEFoundationCuda<Precision, mixed>::load(const std::string& filename, con
                             same = m[e] == std::array<int, 3>{T::m[e].o, T::m[e].q, T::m[e].n};
                         return same;
                     };
-                    if (not same or not contraction("0", Sh{}) or not contraction("1", Tables<0>{}))
+                    if (not same or not contraction("0", Sh{}) or not contraction("1", Tables<Sh::L_out>{}))
                         throw std::runtime_error(prefix + "the model's tensor products differ "
                                                           "from those of its preset");
                 }
@@ -1677,7 +1685,7 @@ void MACEFoundationCuda<Precision, mixed>::load(const std::string& filename, con
                     num_e[l] = Sh::num_e(l);
                     width[l] = Sh::width(l);
                 }
-            }))
+            }, L_out))
         throw std::runtime_error(prefix + "the model (" + std::to_string(C) + " channels, L_max "
                                  + std::to_string(L_max) + ", " + std::to_string(CN) + " node channels) "
                                    "is not of a preset shape: " + preset_names);
