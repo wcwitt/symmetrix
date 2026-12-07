@@ -115,9 +115,12 @@ def assemble(wheels, output_dir, default=None):
     first_descriptor = next(iter(variants.values()))[0]
     package_dir = str(PurePosixPath(first_descriptor).parent)
     manifest_path = f"{package_dir}/architectures.json"
-    manifest = json.dumps(
-        {"default": default, "architectures": architectures}, indent=2
-    ).encode() + b"\n"
+    manifest = (
+        json.dumps(
+            {"default": default, "architectures": architectures}, indent=2
+        ).encode()
+        + b"\n"
+    )
     manifest_info = zipfile.ZipInfo(manifest_path)
     manifest_info.compress_type = zipfile.ZIP_DEFLATED
     combined[manifest_path] = (manifest_info, manifest)
@@ -128,8 +131,7 @@ def assemble(wheels, output_dir, default=None):
         raise ValueError("output wheel would overwrite an input wheel")
 
     record_rows = [
-        _record_line(name, data)
-        for name, (_, data) in sorted(combined.items())
+        _record_line(name, data) for name, (_, data) in sorted(combined.items())
     ]
     record_rows.append((record_path, "", ""))
     record_buffer = io.StringIO(newline="")
@@ -148,8 +150,18 @@ def assemble(wheels, output_dir, default=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheels", type=Path, nargs="+", help="wheel files to be merged")
-    parser.add_argument("--output-dir", "-o", type=Path, required=True, help="Directory for output wheel")
-    parser.add_argument("--default-architecture", "-d", help="Default architecture to fall back to at runtime if none specified")
+    parser.add_argument(
+        "--output-dir",
+        "-o",
+        type=Path,
+        required=True,
+        help="Directory for output wheel",
+    )
+    parser.add_argument(
+        "--default-architecture",
+        "-d",
+        help="Default architecture to fall back to at runtime if none specified",
+    )
     args = parser.parse_args()
     output = assemble(args.wheels, args.output_dir, args.default_architecture)
     print(output)
