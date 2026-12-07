@@ -11,7 +11,7 @@ namespace py = pybind11;
 
 void bind_multilayer_perceptron_kokkos(py::module_ &m)
 {
-    py::class_<MultilayerPerceptronKokkos>(m, "MultilayerPerceptronKokkos")
+    py::class_<MultilayerPerceptronKokkos>(m, "MultilayerPerceptronKokkos", py::module_local())
         .def(py::init<std::vector<int>,std::vector<std::vector<double>>,double>())
         .def("evaluate",
             [](MultilayerPerceptronKokkos& self,

@@ -8,13 +8,34 @@ cd symmetrix/symmetrix
 pip install .
 ```
 
-If CUDA or a GPU is not detected, the defaults will build a CPU-only version, and the `use_kokkos`
-flag to the ASE calculator will switch between the non-Kokkos implementation, which runs
-on `OMP_NUM_THREADS` OpenMP threads, and Kokkos-Serial. Both accept `dtype="float32"`.
+Each build produces one named native architecture. The default name is `cpu` when no CUDA compiler
+is detected and `cuda` when one is detected. Override the name, for example when producing several
+optimized variants, with
+```
+python -m pip wheel . -w wheel-cpu-avx512 \
+    -Ccmake.define.CMAKE_CUDA_COMPILER=OFF \
+    -Ccmake.define.SYMMETRIX_ARCHITECTURE_NAME=cpu_avx512
 
-If CUDA and a GPU are available at build time, the defaults should produce a Kokkos-CUDA GPU version
-of the package. The `use_kokkos` flag to the ASE calculator
-will then switch between non-Kokkos CPU and Kokkos-CUDA GPU implementations.
+python -m pip wheel . -w wheel-cuda-sm80 \
+    -Ccmake.define.CMAKE_CUDA_ARCHITECTURES=80 \
+    -Ccmake.define.SYMMETRIX_ARCHITECTURE_NAME=cuda_sm80
+```
+Architecture names must be valid Python identifiers. They label variants but do not themselves
+enable CUDA or select compiler options.
+
+Independently built wheels with the same package version, Python ABI and platform tag can be merged:
+```
+python tools/assemble_wheel.py --output-dir dist \
+    --default-architecture cpu \
+    wheel-cpu/*.whl wheel-cpu-avx512/*.whl wheel-cuda-sm80/*.whl
+```
+Select a variant with `Symmetrix(model, architecture="cuda_sm80")`. If `architecture` is omitted,
+the `SYMMETRIX_ARCHITECTURE` environment variable or the assembled wheel's default is used.
+The older `device=` argument remains an alias for `architecture=`.
+
+For a CPU architecture, `use_kokkos` switches between the non-Kokkos OpenMP implementation and
+Kokkos-Serial. For a CUDA architecture it switches between the non-Kokkos CPU implementation and
+Kokkos-CUDA.
 
 For other build types, `CMake` settings need to be specified explicitly, and
 they can be passed as arguments to the `pip install` command, e.g.

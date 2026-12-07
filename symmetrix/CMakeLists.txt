@@ -7,7 +7,13 @@ endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_CUDA_VISIBILITY_PRESET hidden)
+set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF CACHE BOOL "Disable IPO.")
+
+set(SYMMETRIX_ARCHITECTURE_NAME "" CACHE STRING
+    "Logical name of this compiled Symmetrix architecture variant.")
 
 # TODO: return to this
 set(SYMMETRIX_KOKKOS ON CACHE BOOL "Enable Symmetrix-Kokkos.")
@@ -50,6 +56,21 @@ if(_cuda_found)
   endif()
 endif()
 
+if(NOT SYMMETRIX_ARCHITECTURE_NAME)
+  if(_cuda_found)
+    set(SYMMETRIX_ARCHITECTURE_NAME "cuda")
+  else()
+    set(SYMMETRIX_ARCHITECTURE_NAME "cpu")
+  endif()
+endif()
+if(NOT SYMMETRIX_ARCHITECTURE_NAME MATCHES "^[A-Za-z_][A-Za-z0-9_]*$")
+  message(FATAL_ERROR
+    "SYMMETRIX_ARCHITECTURE_NAME='${SYMMETRIX_ARCHITECTURE_NAME}' is invalid. "
+    "Architecture names must be valid Python identifiers.")
+endif()
+set(SYMMETRIX_EXTENSION_NAME "_symmetrix_${SYMMETRIX_ARCHITECTURE_NAME}")
+message(STATUS "Symmetrix: building architecture '${SYMMETRIX_ARCHITECTURE_NAME}' as ${SYMMETRIX_EXTENSION_NAME}.")
+
 find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
 
 add_subdirectory(../libsymmetrix ${CMAKE_CURRENT_BINARY_DIR}/libsymmetrix)
@@ -89,7 +110,10 @@ if(SYMMETRIX_KOKKOS)
 endif()
 
 pybind11_add_module(symmetrix_bindings MODULE ${SYMMETRIX_BINDINGS} source/cpp/symmetrix.cpp)
-set_target_properties(symmetrix_bindings PROPERTIES OUTPUT_NAME symmetrix)
+set_target_properties(symmetrix_bindings PROPERTIES OUTPUT_NAME "${SYMMETRIX_EXTENSION_NAME}")
+target_compile_definitions(symmetrix_bindings PRIVATE
+    SYMMETRIX_PY_MODULE=${SYMMETRIX_EXTENSION_NAME}
+    SYMMETRIX_ARCHITECTURE_NAME="${SYMMETRIX_ARCHITECTURE_NAME}")
 target_link_libraries(symmetrix_bindings PRIVATE symmetrix)
 if(NOT APPLE)
     target_link_options(symmetrix_bindings PRIVATE -Wl,--exclude-libs,ALL)
@@ -99,4 +123,29 @@ if(SYMMETRIX_KOKKOS)
     target_link_libraries(symmetrix_bindings PRIVATE Kokkos::kokkos)
 endif()
 
+if(Kokkos_ENABLE_CUDA)
+    target_compile_definitions(symmetrix_bindings PRIVATE SYMMETRIX_CUDA_ENABLED)
+    set(_symmetrix_cuda_json true)
+else()
+    set(_symmetrix_cuda_json false)
+endif()
+
+set(_architecture_descriptor
+    "${CMAKE_CURRENT_BINARY_DIR}/${SYMMETRIX_EXTENSION_NAME}.json")
+file(WRITE "${_architecture_descriptor}"
+    "{\n"
+    "  \"architecture\": \"${SYMMETRIX_ARCHITECTURE_NAME}\",\n"
+    "  \"module\": \"${SYMMETRIX_EXTENSION_NAME}\",\n"
+    "  \"cuda\": ${_symmetrix_cuda_json},\n"
+    "  \"cuda_architectures\": \"${SYMMETRIX_CUDA_ARCHITECTURES}\"\n"
+    "}\n")
+set(_architecture_manifest "${CMAKE_CURRENT_BINARY_DIR}/architectures.json")
+file(WRITE "${_architecture_manifest}"
+    "{\n"
+    "  \"default\": \"${SYMMETRIX_ARCHITECTURE_NAME}\",\n"
+    "  \"architectures\": [\"${SYMMETRIX_ARCHITECTURE_NAME}\"]\n"
+    "}\n")
+
 install(TARGETS symmetrix_bindings DESTINATION symmetrix)
+install(FILES "${_architecture_descriptor}" "${_architecture_manifest}"
+        DESTINATION symmetrix)

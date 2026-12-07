@@ -11,7 +11,7 @@ template <typename Precision>
 void bind_mace(py::module_ &m, const char* class_name)
 {
     using M = MACE<Precision>;
-    py::class_<M>(m, class_name)
+    py::class_<M>(m, class_name, py::module_local())
         .def(py::init<std::string>())
         .def_readonly("atomic_numbers", &M::atomic_numbers)
         .def_readonly("r_cut", &M::r_cut)

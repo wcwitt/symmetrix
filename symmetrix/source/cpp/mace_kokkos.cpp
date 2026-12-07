@@ -11,7 +11,7 @@ namespace py = pybind11;
 template <typename Precision>
 void bind_mace_kokkos(py::module_ &m, const char* class_name)
 {
-    py::class_<MACEKokkos<Precision>>(m, class_name)
+    py::class_<MACEKokkos<Precision>>(m, class_name, py::module_local())
         .def(py::init<std::string>())
         .def_property_readonly("atomic_numbers",
             [] (MACEKokkos<Precision>& self) {

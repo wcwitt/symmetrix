@@ -9,7 +9,7 @@ namespace py = pybind11;
 
 void bind_multilayer_perceptron(py::module_ &m)
 {
-    py::class_<MultilayerPerceptron>(m, "MultilayerPerceptron")
+    py::class_<MultilayerPerceptron>(m, "MultilayerPerceptron", py::module_local())
         .def(py::init<std::vector<int>,std::vector<std::vector<double>>,double>())
         .def("evaluate", &MultilayerPerceptron::evaluate)
         .def("evaluate_gradient", &MultilayerPerceptron::evaluate_gradient)

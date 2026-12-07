@@ -22,7 +22,7 @@ except ImportError:
 from ase.calculators.calculator import BaseCalculator, all_changes
 from ase.stress import full_3x3_to_voigt_6_stress
 
-from . import symmetrix
+from ._architectures import load_native
 
 
 def _is_nequip(model_file):
@@ -48,6 +48,15 @@ class Symmetrix(BaseCalculator):
         to convert on the fly
     species: list(int / str)
         Elements to convert, required when model_file is a torch model
+    dtype: "float64" or "float32"
+        Floating-point precision used by the evaluator.
+    use_kokkos: bool
+        Use the Kokkos evaluator implementation.
+    architecture: str
+        Name of the compiled native architecture to use. If omitted, use the
+        wheel or ``SYMMETRIX_ARCHITECTURE`` environment default.
+    device: str
+        Deprecated compatibility alias for ``architecture``.
 
     Notes
     -----
@@ -56,8 +65,24 @@ class Symmetrix(BaseCalculator):
 
     implemented_properties = ["energy", "free_energy", "energies", "forces", "stress"]
 
-    def __init__(self, model_file, dtype="float64", use_kokkos=True, **kwargs):
+    def __init__(
+        self,
+        model_file,
+        dtype="float64",
+        use_kokkos=True,
+        device=None,
+        architecture=None,
+        **kwargs,
+    ):
         BaseCalculator.__init__(self)
+        if architecture is not None and device is not None:
+            raise ValueError("Specify either architecture or device, not both.")
+        if architecture is None:
+            architecture = device
+        symmetrix = load_native(architecture)
+        self._symmetrix = symmetrix
+        self.architecture = symmetrix.__architecture__
+        self.device = self.architecture
         if dtype not in ["float32", "float64"]:
             raise ValueError(
                 f"Unsupported dtype '{dtype}'. Supported dtypes are 'float64' and 'float32'."

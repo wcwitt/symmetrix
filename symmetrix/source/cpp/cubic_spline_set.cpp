@@ -9,7 +9,7 @@ namespace py = pybind11;
 
 void bind_cubic_spline_set(py::module_ &m)
 {
-    py::class_<CubicSplineSet<double>>(m, "CubicSplineSet")
+    py::class_<CubicSplineSet<double>>(m, "CubicSplineSet", py::module_local())
         .def(py::init<double,double,std::vector<std::vector<double>>,std::vector<std::vector<double>>>())
         .def("evaluate",
             [](CubicSplineSet<double>& self, double r, py::array_t<double> values_numpy) {

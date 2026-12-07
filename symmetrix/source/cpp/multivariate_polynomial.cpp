@@ -9,7 +9,7 @@ namespace py = pybind11;
 
 void bind_multivariate_polynomial(py::module_ &m)
 {
-    py::class_<MultivariatePolynomial>(m, "MultivariatePolynomial")
+    py::class_<MultivariatePolynomial>(m, "MultivariatePolynomial", py::module_local())
         .def(py::init<int,std::vector<double>,std::vector<std::vector<int>>>())
         .def("evaluate", &MultivariatePolynomial::evaluate)
         .def("evaluate_simple", &MultivariatePolynomial::evaluate_simple)

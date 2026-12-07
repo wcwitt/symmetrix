@@ -11,7 +11,7 @@ namespace py = pybind11;
 
 void bind_multivariate_polynomial_kokkos(py::module_ &m)
 {
-    py::class_<MultivariatePolynomialKokkos>(m, "MultivariatePolynomialKokkos")
+    py::class_<MultivariatePolynomialKokkos>(m, "MultivariatePolynomialKokkos", py::module_local())
         .def(py::init<int,std::vector<double>,std::vector<std::vector<int>>>())
         .def("evaluate",
             [] (MultivariatePolynomialKokkos& self,

@@ -9,7 +9,7 @@ namespace py = pybind11;
 
 void bind_cubic_spline_kokkos(py::module_ &m)
 {
-    py::class_<CubicSplineKokkos>(m, "CubicSplineKokkos")
+    py::class_<CubicSplineKokkos>(m, "CubicSplineKokkos", py::module_local())
         .def(py::init<double,double,std::vector<double>,std::vector<double>>())
         .def("evaluate", &CubicSplineKokkos::evaluate)
         .def("evaluate_deriv", &CubicSplineKokkos::evaluate_deriv)

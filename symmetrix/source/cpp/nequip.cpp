@@ -11,7 +11,7 @@ template <typename Precision>
 void bind_nequip(py::module_ &m, const char* class_name)
 {
     using N = NequIP<Precision>;
-    py::class_<N>(m, class_name)
+    py::class_<N>(m, class_name, py::module_local())
         .def(py::init<std::string>())
         .def_readonly("atomic_numbers", &N::atomic_numbers)
         .def_readonly("r_cut", &N::r_cut)

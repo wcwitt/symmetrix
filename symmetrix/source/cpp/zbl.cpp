@@ -7,7 +7,7 @@ namespace py = pybind11;
 
 void bind_zbl(py::module_ &m)
 {
-    py::class_<ZBL>(m, "ZBL")
+    py::class_<ZBL>(m, "ZBL", py::module_local())
         .def(py::init<double,double,std::vector<double>,std::vector<double>,int>())
         .def("compute", &ZBL::compute)
         .def("compute_gradient", &ZBL::compute_gradient)

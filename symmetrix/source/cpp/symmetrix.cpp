@@ -28,10 +28,23 @@ void bind_tools_kokkos(py::module_ &m);
 void bind_zbl_kokkos(py::module_ &m);
 #endif
 
-PYBIND11_MODULE(symmetrix, m)
+#ifndef SYMMETRIX_PY_MODULE
+#define SYMMETRIX_PY_MODULE _symmetrix_cpu
+#endif
+#ifndef SYMMETRIX_ARCHITECTURE_NAME
+#define SYMMETRIX_ARCHITECTURE_NAME "cpu"
+#endif
+
+PYBIND11_MODULE(SYMMETRIX_PY_MODULE, m)
 {
     m.doc() = "symmetrix";
     m.attr("__version__") = SYMMETRIX_VERSION;
+    m.attr("__architecture__") = SYMMETRIX_ARCHITECTURE_NAME;
+#ifdef SYMMETRIX_CUDA_ENABLED
+    m.attr("__cuda_enabled__") = true;
+#else
+    m.attr("__cuda_enabled__") = false;
+#endif
 
     bind_cubic_spline(m);
     bind_cubic_spline_set(m);

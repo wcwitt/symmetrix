@@ -8,7 +8,7 @@ namespace py = pybind11;
 
 void bind_mace_polar(py::module_ &m)
 {
-    py::class_<MACEPolar>(m, "MACEPolar")
+    py::class_<MACEPolar>(m, "MACEPolar", py::module_local())
         .def(py::init<std::string>())
         .def_readonly("atomic_numbers", &MACEPolar::atomic_numbers)
         .def_readonly("r_cut", &MACEPolar::r_cut)
