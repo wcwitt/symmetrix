@@ -147,9 +147,9 @@ def assemble(wheels, output_dir, default=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("wheels", type=Path, nargs="+")
-    parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--default-architecture")
+    parser.add_argument("wheels", type=Path, nargs="+", help="wheel files to be merged")
+    parser.add_argument("--output-dir", "-o", type=Path, required=True, help="Directory for output wheel")
+    parser.add_argument("--default-architecture", "-d", help="Default architecture to fall back to at runtime if none specified")
     args = parser.parse_args()
     output = assemble(args.wheels, args.output_dir, args.default_architecture)
     print(output)
