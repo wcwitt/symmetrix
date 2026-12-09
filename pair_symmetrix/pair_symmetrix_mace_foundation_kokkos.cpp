@@ -275,7 +275,7 @@ void PairSymmetrixMACEFoundationKokkos<Precision, mixed>::compute(int eflag, int
   try {
     with_preset(mace->num_channels, mace->L_max, mace->num_channels_node, [&](auto s) {
       this->template compute_shape<decltype(s)>(eflag, vflag);
-    });
+    }, mace->L_out);
   } catch (std::exception& e) {
     error->one(FLERR, "{}", e.what());
   }

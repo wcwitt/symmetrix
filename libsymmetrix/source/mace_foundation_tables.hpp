@@ -477,13 +477,16 @@ template <> struct Tables<2> {
         {4, 160, 5}};
 };
 
-template <int C_, int L_max_, int CN_ = C_, bool gated_ = false> struct Shape : Tables<L_max_> {
+// L_out: the largest L of the second-layer product (0 unless the last layer has equivariant features)
+template <int C_, int L_max_, int CN_ = C_, bool gated_ = false, int L_out_ = 0> struct Shape : Tables<L_max_> {
     using T = Tables<L_max_>;
     static constexpr int C = C_;
     static constexpr int CN = CN_;
     static constexpr int L_max = L_max_;
     static constexpr int num_LM = (L_max_ + 1)*(L_max_ + 1);
     static constexpr bool gated = gated_;
+    static constexpr int L_out = L_out_;
+    static constexpr int num_LO = (L_out_ + 1)*(L_out_ + 1);
     static constexpr int width(int l) { return l == 0 and gated ? 4*CN : CN; }
     static constexpr int num_e(int l) {
         int n = 0;
@@ -506,14 +509,19 @@ template <class Sh> constexpr int next_term(int q) {
     return -1;
 }
 
+#ifdef SYMMETRIX_MACE_PRESETS  // the shapes to build for instead, e.g. Shape<64, 1>, Shape<192, 2>
+using Presets = std::tuple<SYMMETRIX_MACE_PRESETS>;
+constexpr const char* preset_names = "those of SYMMETRIX_MACE_PRESETS";
+#else
 using Presets = std::tuple<Shape<96, 0>, Shape<128, 0>, Shape<128, 1>, Shape<224, 2>, Shape<256, 1>,
                            Shape<128, 1, 512, true>>;
 constexpr const char* preset_names = "96/0 (MACE-OFF small), 128/0 (small), 128/1 (medium), 224/2 (MACE-OFF large), "
                                      "256/1 (MACE-MP-0 large), 128/1 with 512 node channels (MACE-MH-1)";
+#endif
 
-template <class F> bool with_preset(int C, int L_max, int CN, F&& f) {
+template <class F> bool with_preset(int C, int L_max, int CN, F&& f, int L_out = 0) {
     return std::apply([&](auto... s) {
-        return ((s.C == C and s.L_max == L_max and s.CN == CN and (f(s), true)) or ...);
+        return ((s.C == C and s.L_max == L_max and s.CN == CN and s.L_out == L_out and (f(s), true)) or ...);
     }, Presets{});
 }
 
