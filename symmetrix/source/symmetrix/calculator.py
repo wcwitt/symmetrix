@@ -48,6 +48,8 @@ class Symmetrix(BaseCalculator):
         to convert on the fly
     species: list(int / str)
         Elements to convert, required when model_file is a torch model
+    use_kokkos: bool, default False
+        Use the Kokkos implementation instead of the non-Kokkos CPU implementation
 
     Notes
     -----
@@ -56,7 +58,7 @@ class Symmetrix(BaseCalculator):
 
     implemented_properties = ["energy", "free_energy", "energies", "forces", "stress"]
 
-    def __init__(self, model_file, dtype="float64", use_kokkos=True, **kwargs):
+    def __init__(self, model_file, dtype="float64", use_kokkos=False, **kwargs):
         BaseCalculator.__init__(self)
         if dtype not in ["float32", "float64"]:
             raise ValueError(

@@ -65,6 +65,9 @@ One can import the ASE calculator with
 ```
 from symmetrix import Symmetrix
 ```
+The calculator defaults to `use_kokkos=False`, using the non-Kokkos CPU implementation.
+Pass `use_kokkos=True` to select the Kokkos implementation when built with Kokkos support.
+
 See [the source code](source/symmetrix/calculator.py) and [this test](test/test_symmetrix_calc.py)
 for additional details.
 
