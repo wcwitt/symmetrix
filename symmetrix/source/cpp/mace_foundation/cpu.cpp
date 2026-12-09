@@ -1,4 +1,5 @@
 
+#include "cpu_preset.hpp"
 #include "evaluator.hpp"
 #include "mace_foundation.hpp"
 
@@ -21,7 +22,6 @@ struct MACEFoundationCPU : Evaluator {
     MACEFoundationCPU(const std::string& file, double skin);
     double compute(int n, const double* x, const int* numbers, const double* cell, const bool* pbc,
                    double* forces, double* virial, double* energies) override;
-    template <class Sh> void compute_node_energies_forces();
 
     MACEFoundation<Precision> mace;
     double skin;
@@ -164,7 +164,7 @@ double MACEFoundationCPU<Precision>::compute(int n, const double* x, const int* 
     if (short_pair) throw std::runtime_error("MACEFoundation: a pair is closer than the model's r_min");
 
     with_preset(mace.num_channels, mace.L_max, mace.num_channels_node, [&](auto s) {
-        this->template compute_node_energies_forces<decltype(s)>();
+        compute_node_energies_forces<Precision, preset_index<decltype(s)>()>(mace);
     });
 
     // forces
@@ -199,18 +199,6 @@ double MACEFoundationCPU<Precision>::compute(int n, const double* x, const int* 
     }
     std::copy(vir, vir + 6, virial);
     return energy;
-}
-
-template <class Precision>
-template <class Sh>
-void MACEFoundationCPU<Precision>::compute_node_energies_forces()
-{
-    // E = \sum_i E_i,  \mathbf{r}_{ij} = \mathbf{x}_j - \mathbf{x}_i,  \mathbf{F}_{ij} = -\partial E / \partial \mathbf{r}_{ij},  \bar{X} = \partial E / \partial X
-    mace.template compute_first_layer<Sh>();
-    mace.template compute_second_layer<Sh>();
-    mace.template compute_readouts<Sh>();
-    mace.template reverse_second_layer<Sh>();
-    mace.template reverse_first_layer<Sh>();
 }
 
 }  // namespace
