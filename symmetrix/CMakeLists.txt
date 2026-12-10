@@ -9,8 +9,15 @@ set(CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF CACHE BOOL "Disable IPO.")
 
+include(CheckLanguage)
+check_language(CUDA)
+set(_symmetrix_kokkos_default OFF)
+if(CMAKE_CUDA_COMPILER)
+  set(_symmetrix_kokkos_default ON)
+endif()
+
 # TODO: return to this
-set(SYMMETRIX_KOKKOS ON CACHE BOOL "Enable Symmetrix-Kokkos.")
+option(SYMMETRIX_KOKKOS "Enable Kokkos mode in Symmetrix." ${_symmetrix_kokkos_default})
 set(Kokkos_ENABLE_SERIAL ON CACHE BOOL "Set Kokkos_ENABLE_CUDA.")
 set(Kokkos_ARCH_NATIVE ON CACHE BOOL "Set Kokkos_ARCH_NATIVE.")
 set(Kokkos_ENABLE_AGGRESSIVE_VECTORIZATION ON CACHE BOOL "Set Kokkos_ENABLE_AGGRESSIVE_VECTORIZATION.")
@@ -18,8 +25,6 @@ set(KokkosKernels_INST_DOUBLE OFF CACHE BOOL "Disable explicit instantiation of 
 set(KokkosKernels_INST_LAYOUTLEFT OFF CACHE BOOL "Disable explicit instantiation of layoutleft kernels.")
 
 # check for cuda
-include(CheckLanguage)
-check_language(CUDA)
 set(_cuda_found FALSE)
 if(CMAKE_CUDA_COMPILER)
   set(_cuda_found TRUE)
