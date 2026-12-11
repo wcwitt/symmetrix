@@ -17,11 +17,10 @@ if(CMAKE_CUDA_COMPILER)
   set(_cuda_found TRUE)
 endif()
 
-# TODO: return to this
 if(_cuda_found)
-    option(SYMMETRIX_KOKKOS "Enable Kokkos mode in Symmetrix." ON)
+  set(SYMMETRIX_KOKKOS ON CACHE BOOL "Enable Symmetrix-Kokkos.")
 else()
-    option(SYMMETRIX_KOKKOS "Enable Kokkos mode in Symmetrix." OFF)
+  set(SYMMETRIX_KOKKOS OFF CACHE BOOL "Enable Symmetrix-Kokkos.")
 endif()
 set(Kokkos_ENABLE_SERIAL ON CACHE BOOL "Set Kokkos_ENABLE_CUDA.")
 set(Kokkos_ARCH_NATIVE ON CACHE BOOL "Set Kokkos_ARCH_NATIVE.")
