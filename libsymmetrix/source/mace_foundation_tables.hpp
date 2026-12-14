@@ -1,6 +1,7 @@
 #pragma once
 
 #include <tuple>
+#include <type_traits>
 #include <utility>
 
 namespace {
@@ -510,6 +511,11 @@ using Presets = std::tuple<Shape<96, 0>, Shape<128, 0>, Shape<128, 1>, Shape<224
                            Shape<128, 1, 512, true>>;
 constexpr const char* preset_names = "96/0 (MACE-OFF small), 128/0 (small), 128/1 (medium), 224/2 (MACE-OFF large), "
                                      "256/1 (MACE-MP-0 large), 128/1 with 512 node channels (MACE-MH-1)";
+
+template <class Sh, std::size_t I = 0> constexpr int preset_index() {
+    if constexpr (std::is_same_v<std::tuple_element_t<I, Presets>, Sh>) return I;
+    else return preset_index<Sh, I + 1>();
+}
 
 template <class F> bool with_preset(int C, int L_max, int CN, F&& f) {
     return std::apply([&](auto... s) {
