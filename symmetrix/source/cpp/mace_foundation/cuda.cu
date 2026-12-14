@@ -257,7 +257,7 @@ double MACEFoundationCUDA<Precision, mixed>::compute(int n, const double* x, con
     double energy = 0;
     with_preset(mace.num_channels, mace.L_max, mace.num_channels_node, [&](auto s) {
         energy = this->template compute_shape<decltype(s)>(n, x, cell, forces, virial, energies);
-    });
+    }, mace.L_out);
     return energy;
 }
 
