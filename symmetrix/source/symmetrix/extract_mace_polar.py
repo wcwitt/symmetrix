@@ -185,20 +185,39 @@ def _gated_readout(r, irreps_in):
 
 
 def _float64_U(model):
-    """The products' U tensors in float64 where the model stores them rounded to float32"""
+    """The products' U tensors in float64 where the model stores them rounded to float32.
+
+    Each U is recomputed in the Clebsch-Gordan basis it was built in: the full one, or
+    the reduced one of a model built with use_reduced_cg. U_matrix_real is called with
+    use_cueq_cg set explicitly because its default picks the reduced basis whenever
+    cuequivariance is importable, whatever the model holds."""
     from mace.tools.cg import U_matrix_real
 
     for product in model.products:
         s = product.symmetric_contractions
         irreps = Irreps([(1, ir) for _, ir in s.irreps_in])
         for o, c in enumerate(s.contractions):
+            ir = Irreps([(1, s.irreps_out[o].ir)])
             for nu in range(1, c.correlation + 1):
                 U = c.U_tensors(nu)
-                if torch.equal(U, U.float().to(U.dtype)):
-                    ir = Irreps([(1, s.irreps_out[o].ir)])
-                    V = U_matrix_real(irreps, ir, nu, dtype=torch.float64)[-1]
-                    assert (V - U).abs().max() <= 1e-6 * U.abs().max()
-                    setattr(c, f"U_matrix_{nu}", V)
+                if not torch.equal(U, U.float().to(U.dtype)):
+                    continue
+                for reduced in (False, True):
+                    V = U_matrix_real(
+                        irreps, ir, nu, dtype=torch.float64, use_cueq_cg=reduced
+                    )[-1].to(U.device)
+                    if (
+                        V.shape == U.shape
+                        and (V - U).abs().max() <= 1e-6 * U.abs().max()
+                    ):
+                        break
+                else:
+                    raise ValueError(
+                        f"U_matrix_{nu} of symmetric contraction {o} matches neither "
+                        f"the full nor the reduced Clebsch-Gordan basis of {irreps} "
+                        f"-> {ir} (shape {tuple(U.shape)})"
+                    )
+                setattr(c, f"U_matrix_{nu}", V)
 
 
 def extract_mace_data_polar(model, atomic_numbers, num_spline_points, r_min):

@@ -73,29 +73,16 @@ class PolarTorch(Calculator):
         super().__init__()
         import mace  # noqa: F401, before e3nn: allows the full pickles e3nn and the model load
         import torch
-        from e3nn import o3
         from mace.tools import utils
-        from mace.tools.cg import U_matrix_real
+
+        from symmetrix.extract_mace_polar import _float64_U
 
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         model = torch.load(path, map_location=self.device, weights_only=False).to(
             self.device
         )
         model = model.to(torch.float64).eval()
-        for p in model.products:
-            s = p.symmetric_contractions
-            irreps = o3.Irreps([(1, ir) for _, ir in s.irreps_in])
-            for o, c in enumerate(s.contractions):
-                for nu in range(1, c.correlation + 1):
-                    U = c.U_tensors(nu)
-                    if torch.equal(U, U.float().double()):
-                        V = U_matrix_real(
-                            irreps,
-                            o3.Irreps([(1, s.irreps_out[o].ir)]),
-                            nu,
-                            dtype=torch.float64,
-                        )[-1]
-                        setattr(c, f"U_matrix_{nu}", V.to(U.device))
+        _float64_U(model)
         for q in model.parameters():
             q.requires_grad_(False)
         self.model = model
@@ -269,3 +256,49 @@ def test_rejects_unknown_device_and_dtype(device, dtype, match):
     # refused before the model file is read
     with pytest.raises(ValueError, match=match):
         MACEPolar("model.json", device=device, dtype=dtype)
+
+
+@pytest.mark.parametrize("reduced", [False, True])
+def test_float64_U_keeps_the_model_basis(reduced):
+    """The float64 U of a float32 model is recomputed in the basis the model was built in, full or reduced, whatever
+    the default of U_matrix_real on this host"""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("mace")
+    from types import SimpleNamespace
+
+    from e3nn import o3
+    from mace.modules.symmetric_contraction import SymmetricContraction
+    from mace.tools.cg import CUET_AVAILABLE, U_matrix_real
+
+    from symmetrix.extract_mace_polar import _float64_U
+
+    if reduced and not CUET_AVAILABLE:
+        pytest.skip("the reduced basis needs cuequivariance")
+    irreps_in = o3.Irreps("4x0e+4x1o+4x2e+4x3o")
+    irreps_out = o3.Irreps("4x0e+4x1o")
+    default = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float32)
+    try:
+        s = SymmetricContraction(
+            irreps_in, irreps_out, 3, use_reduced_cg=reduced, num_elements=2
+        ).to(torch.float64)
+    finally:
+        torch.set_default_dtype(default)
+    stored = {
+        (o, nu): c.U_tensors(nu).clone()
+        for o, c in enumerate(s.contractions)
+        for nu in range(1, 4)
+    }
+    _float64_U(SimpleNamespace(products=[SimpleNamespace(symmetric_contractions=s)]))
+    coupling = o3.Irreps([(1, ir) for _, ir in irreps_in])
+    for o, c in enumerate(s.contractions):
+        out = o3.Irreps([(1, irreps_out[o].ir)])
+        for nu in range(1, 4):
+            U, V = stored[o, nu], c.U_tensors(nu)
+            assert V.shape == U.shape
+            assert (V - U).abs().max() <= 1e-6 * U.abs().max()
+            if not reduced:
+                full = U_matrix_real(
+                    coupling, out, nu, dtype=torch.float64, use_cueq_cg=False
+                )
+                assert torch.equal(V, full[-1])
