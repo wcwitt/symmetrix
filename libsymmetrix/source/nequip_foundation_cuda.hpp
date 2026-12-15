@@ -79,7 +79,8 @@ template <class Tune, int num_layers_, int l_max_, int emb_, int... mul_> struct
     static constexpr int yw = yblk(l_max + 1);
 };
 using Presets = std::tuple<Shape<TuningS, 2, 1, 32, 128, 64>, Shape<TuningM, 4, 2, 32, 128, 64, 32>,
-                           Shape<TuningL, 6, 3, 48, 128, 64, 32, 32>, Shape<TuningXL, 6, 4, 32, 320, 96, 64, 32, 32>>;
+                           Shape<TuningL, 6, 3, 48, 128, 64, 32, 32>, Shape<TuningL, 6, 3, 32, 128, 64, 32, 32>,
+                           Shape<TuningXL, 6, 4, 32, 320, 96, 64, 32, 32>>;
 constexpr const char* preset_names = "NequIP-OAM-S, M, L and XL";
 
 template <class F> bool with_preset(int num_layers, int l_max, int emb, int mul0, F&& f) {
