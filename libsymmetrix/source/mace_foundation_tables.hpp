@@ -506,9 +506,9 @@ template <class Sh> constexpr int next_term(int q) {
     return -1;
 }
 
-using Presets = std::tuple<Shape<96, 0>, Shape<128, 0>, Shape<128, 1>, Shape<224, 2>, Shape<256, 1>,
+using Presets = std::tuple<Shape<96, 0>, Shape<128, 0>, Shape<128, 1>, Shape<128, 2>, Shape<224, 2>, Shape<256, 1>,
                            Shape<128, 1, 512, true>>;
-constexpr const char* preset_names = "96/0 (MACE-OFF small), 128/0 (small), 128/1 (medium), 224/2 (MACE-OFF large), "
+constexpr const char* preset_names = "96/0 (MACE-OFF small), 128/0 (small), 128/1 (medium), 128/2 (MP-0 L2), 224/2 (MACE-OFF large), "
                                      "256/1 (MACE-MP-0 large), 128/1 with 512 node channels (MACE-MH-1)";
 
 template <class F> bool with_preset(int C, int L_max, int CN, F&& f) {

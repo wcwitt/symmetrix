@@ -5,6 +5,17 @@ from ase.calculators.calculator import BaseCalculator, all_changes
 
 
 class MACEFoundation(BaseCalculator):
+    """Evaluate a version-3 MACE foundation JSON with analytic forces.
+
+    CPU supports float32 and float64. On Apple Silicon, a build with
+    SYMMETRIX_METAL=ON supports device="metal", dtype="float32" for the
+    compiled presets with padded basis widths 32, 64 or 96. Density scaling
+    and ZBL are optional. The gated 128/1 preset uses 512 node channels
+    and ordered pairs. The other presets use unordered pairs.
+    The neighbor list skin is in angstroms.
+    Stress is returned for fully periodic cells.
+    """
+
     implemented_properties = ["energy", "free_energy", "energies", "forces", "stress"]
 
     def __init__(self, model_file, device="cuda", dtype="float64", skin=1.0):
@@ -36,6 +47,7 @@ class MACEFoundation(BaseCalculator):
 
 
 class NequIPFoundation(BaseCalculator):
+    """NequIP v3 inference on CPU, CUDA or Apple Metal (float32)."""
     implemented_properties = ["energy", "free_energy", "energies", "forces", "stress"]
 
     def __init__(self, model_file, device="cuda", dtype="float64", skin=1.0):
@@ -67,23 +79,26 @@ class NequIPFoundation(BaseCalculator):
 
 
 class MACEPolar(BaseCalculator):
-    """PolarMACE models in ASE: on the CPU with the arithmetic of pair_style symmetrix/mace/polar, or on the GPU with
-    that of symmetrix/mace/polar/cuda.
+    """PolarMACE models in ASE with reciprocal-space electrostatics.
 
     Parameters
     ----------
     model_file: str
         Symmetrix JSON of a PolarMACE model, from symmetrix_extract_mace.
-    device: "cpu" or "cuda"
+    device: "cpu", "metal" or "cuda"
+        "metal" requires a SYMMETRIX_METAL build on Apple Silicon and float32.
+        Only zero external electric field is supported on Metal.
         "cuda" requires a build that found CUDA and supports MACE-POLAR-1's tensor products only.
     dtype: "float64", "float32" or "float32-mixed"
         "float64" on the CPU; "float32" (default) or "float32-mixed" (fp16 tensor-core GEMMs to float32 accuracy) on
-        the GPU.
+        CUDA. Metal uses float32.
     charge, spin: float
         Total charge and spin multiplicity used when atoms.info has no "charge" or "spin".
 
-    The electrostatics are the direct k-space sums over the model's k-vectors (the pair styles' `direct` option), so
-    the cell must be periodic in all three directions; their cost grows as the number of atoms times the cell volume.
+    The cell must be periodic in all three directions. Metal chooses a direct sum or
+    an FFT for forward field projection. Set SYMMETRIX_METAL_POLAR_PROJECTION to
+    "direct" before construction to use direct sums throughout. The structure
+    factors and force calculations retain direct sums on all backends.
     The neighbor list is built again on every call.
     """
 
@@ -105,6 +120,14 @@ class MACEPolar(BaseCalculator):
             from .symmetrix import MACEPolar as Evaluator
 
             self.evaluator = Evaluator(str(model_file))
+        elif device == "metal":
+            if dtype is not None and dtype != "float32":
+                raise ValueError("MACEPolar on Metal requires float32")
+            try:
+                from ._mace_polar_metal import MACEPolarMetal
+            except ImportError as e:
+                raise RuntimeError("cannot load MACEPolar Metal, build with SYMMETRIX_METAL=ON") from e
+            self.evaluator = MACEPolarMetal(str(model_file))
         elif device == "cuda":
             dtype = dtype or "float32"
             if dtype not in ("float32", "float32-mixed"):
@@ -120,9 +143,10 @@ class MACEPolar(BaseCalculator):
                 ) from e
             self.evaluator = MACEPolarCuda(str(model_file), dtype == "float32-mixed")
         else:
-            raise ValueError(f"device must be 'cpu' or 'cuda', not '{device}'")
+            raise ValueError(f"device must be 'cpu', 'metal' or 'cuda', not '{device}'")
         self._neighbor_list = neighbor_list
         self._on_cpu = device == "cpu"
+        self._on_metal = device == "metal"
         self._model_numbers = [int(z) for z in self.evaluator.atomic_numbers]
         self._types = np.full(119, -1, dtype=np.int32)
         self._types[self._model_numbers] = np.arange(
@@ -134,6 +158,8 @@ class MACEPolar(BaseCalculator):
         return False
 
     def total_charge_spin(self, atoms):
+        if self._on_metal and np.any(atoms.info.get("external_field", 0.0)):
+            raise ValueError("MACEPolar on Metal requires a zero external field")
         return float(atoms.info.get("charge", self.charge)), float(
             atoms.info.get("spin", self.spin)
         )

@@ -1,5 +1,6 @@
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
 #ifdef _OPENMP
 #include <omp.h>
 #else
@@ -186,8 +187,17 @@ PYBIND11_MODULE(_mace_foundation, m)
                          throw std::invalid_argument("dtype must be 'float64' or 'float32' on the CPU");
                      return mace_foundation_cpu(file, dtype, skin);
                  }
+                 if (device == "metal") {
+                     if (dtype != "float32")
+                         throw std::invalid_argument("MACEFoundation on Metal requires dtype='float32'");
+#ifdef MACE_FOUNDATION_METAL
+                     return mace_foundation_metal(file, skin);
+#else
+                     throw std::runtime_error("symmetrix was built without Metal (use SYMMETRIX_METAL=ON)");
+#endif
+                 }
                  if (device != "cuda")
-                     throw std::invalid_argument("device must be 'cpu' or 'cuda', not '" + device + "'");
+                     throw std::invalid_argument("device must be 'cpu', 'metal' or 'cuda', not '" + device + "'");
 #ifdef MACE_FOUNDATION_CUDA
                  return mace_foundation_cuda(file, dtype, skin);
 #else
@@ -195,6 +205,8 @@ PYBIND11_MODULE(_mace_foundation, m)
 #endif
              }),
              py::arg("model_file"), py::arg("device") = "cuda", py::arg("dtype") = "float64", py::arg("skin") = 1.0)
+        .def_readonly("profile", &Evaluator::profile)
+        .def_readonly("build_info", &Evaluator::build_info)
         .def("compute",
              [](Evaluator& self, Array<double> x, Array<int> numbers, Array<double> cell,
                 Array<bool> pbc, bool energies) {

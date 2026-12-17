@@ -1,6 +1,12 @@
 
 #include "evaluator.hpp"
 #include "mace_foundation.hpp"
+#include "mace_foundation_metal.hpp"
+#include <chrono>
+#include <cstdlib>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -17,13 +23,23 @@ using mace_foundation::neighbor_list;
 namespace {
 
 template <class Precision>
-struct MACEFoundationCPU : Evaluator {
-    MACEFoundationCPU(const std::string& file, double skin);
+struct HostEvaluator : Evaluator {
+    HostEvaluator(const std::string& file, double skin, bool use_metal = false);
     double compute(int n, const double* x, const int* numbers, const double* cell, const bool* pbc,
                    double* forces, double* virial, double* energies) override;
     template <class Sh> void compute_node_energies_forces();
 
     MACEFoundation<Precision> mace;
+    std::unique_ptr<mace_foundation::MetalEngine> metal;
+    std::unique_ptr<HostEvaluator<float>> reference;
+    std::vector<int> cnt;
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point last;
+    void mark(const char* name) {
+        auto now = Clock::now();
+        profile[name] += std::chrono::duration<double>(now-last).count();
+        last = now;
+    }
     double skin;
     int natoms = -1;
     std::vector<double> x0, cell0;
@@ -33,17 +49,46 @@ struct MACEFoundationCPU : Evaluator {
 };
 
 template <class Precision>
-MACEFoundationCPU<Precision>::MACEFoundationCPU(const std::string& file, double skin) : mace(file, "MACEFoundation: "),
-skin(skin)
+HostEvaluator<Precision>::HostEvaluator(const std::string& file, double skin, bool use_metal)
+    : mace(file, "MACEFoundation: ", use_metal), skin(skin)
 {
+    build_info["device"] = use_metal ? "metal" : "cpu";
+    build_info["dtype"] = sizeof(Precision) == 4 ? "float32" : "float64";
+    build_info["channels"] = std::to_string(mace.num_channels);
+    build_info["node_channels"] = std::to_string(mace.num_channels_node);
+    build_info["L_max"] = std::to_string(mace.L_max);
+    build_info["basis_width"] = std::to_string(mace.NB);
+    build_info["density"] = (!mace.A0_splines.empty() || !mace.A1_splines.empty()) ? "yes" : "no";
+    build_info["zbl"] = mace.has_zbl ? "yes" : "no";
+    build_info["gated"] = mace.gated ? "yes" : "no";
+#ifdef _OPENMP
+    build_info["omp_max_threads"] = std::to_string(omp_get_max_threads());
+#endif
+#ifdef MACE_FOUNDATION_ACCELERATE
+    if (!use_metal) build_info["blas"] = "Accelerate";
+#endif
+#ifdef MACE_FOUNDATION_METAL
+    if constexpr (std::is_same_v<Precision, float>) {
+        if (use_metal) {
+            metal = mace_foundation::make_metal(mace, profile);
+            const char* verify = std::getenv("SYMMETRIX_METAL_VERIFY");
+            if (verify && std::string(verify) == "1") {
+                reference = std::make_unique<HostEvaluator<float>>(file, skin);
+                metal->reference = &reference->mace;
+            }
+        }
+    }
+#endif
 }
 
 template <class Precision>
-double MACEFoundationCPU<Precision>::compute(int n, const double* x, const int* numbers,
-                                             const double* cell, const bool* pbc,
-                                         double* forces, double* virial, double* energies) {
+double HostEvaluator<Precision>::compute(int n, const double* x, const int* numbers,
+                                        const double* cell, const bool* pbc,
+                                        double* forces, double* virial, double* energies) {
     std::fill(virial, virial + 6, 0.0);
     if (n == 0) return 0;
+    last = Clock::now();
+    ++profile["calls"];
 
     // nodes
     bool rebuild = n != natoms or not std::equal(numbers, numbers + n, numbers0.begin()) or not std::equal(cell,
@@ -67,6 +112,8 @@ double MACEFoundationCPU<Precision>::compute(int n, const double* x, const int* 
             mace.elem_all[i] = int(it - mace.atomic_numbers.begin());
         }
         neighbor_list(n, x, cell, pbc, mace.r_cut + skin, nl);
+        mark("neighbor_list_s");
+        ++profile["rebuilds"];
         mace.atom_of_node.clear();
         mace.segments.clear();
         for (int t = 0; t < T; ++t) {
@@ -93,7 +140,7 @@ double MACEFoundationCPU<Precision>::compute(int n, const double* x, const int* 
 
     // edges
     const int T = mace.num_elements;
-    std::vector<int> cnt((long)mace.N*T, 0);
+    cnt.assign((long)mace.N*T, 0);
     bool short_pair = false;
     auto candidate = [&](int i, int c, double& dx, double& dy, double& dz) {
         const int j = nl.j[c];
@@ -130,7 +177,8 @@ double MACEFoundationCPU<Precision>::compute(int n, const double* x, const int* 
     mace.geometry.resize(4*E);
     mace.neigh_indices.resize(E);
     mace.row_pair.resize(2*E);
-    mace.edge_forces.resize(3*E);
+    auto* loc = metal ? metal->locations(E) : nullptr;
+    if (!metal) mace.edge_forces.resize(3*E);
 #pragma omp parallel reduction(||:short_pair)
     {
     std::vector<int> off(T);
@@ -149,6 +197,15 @@ double MACEFoundationCPU<Precision>::compute(int n, const double* x, const int* 
             const int b = mace.elem_all[j];
             const int e = off[b]++;
             const double r = std::sqrt(r2);
+            if (r < mace.r_min) {
+                short_pair = true;
+                continue;
+            }
+            if (loc) {
+                const double u = (r - mace.r_min)/mace.h;
+                const int k = std::clamp(int(u), 0, mace.K-1);
+                loc[e] = {k, float(u-k-0.5)};
+            }
             const int p = mace.ordered ? a*T + b : pair_index(a, b, T);
             mace.geometry[4*e] = Precision(dz/r);
             mace.geometry[4*e+1] = Precision(dx/r);
@@ -157,15 +214,24 @@ double MACEFoundationCPU<Precision>::compute(int n, const double* x, const int* 
             mace.neigh_indices[e] = j;
             mace.row_pair[2*e] = mace.row_of_atom[j];
             mace.row_pair[2*e+1] = p;
-            if (r < mace.r_min) short_pair = true;
         }
     }
     }
     if (short_pair) throw std::runtime_error("MACEFoundation: a pair is closer than the model's r_min");
 
-    with_preset(mace.num_channels, mace.L_max, mace.num_channels_node, [&](auto s) {
-        this->template compute_node_energies_forces<decltype(s)>();
-    });
+    mark("graph_s");
+    const Precision* edge;
+    if (metal) {
+        if (reference) reference->compute(n, x, numbers, cell, pbc, forces, virial, nullptr);
+        if constexpr (std::is_same_v<Precision, float>) edge = metal->run(mace, profile);
+        else throw std::logic_error("Metal requires float32");
+        mark("metal_s");
+    } else {
+        with_preset(mace.num_channels, mace.L_max, mace.num_channels_node, [&](auto s) {
+            this->template compute_node_energies_forces<decltype(s)>();
+        });
+        edge = mace.edge_forces.data();
+    }
 
     // forces
     std::fill(forces, forces + 3*(long)n, 0.0);
@@ -177,9 +243,9 @@ double MACEFoundationCPU<Precision>::compute(int n, const double* x, const int* 
         if (energies) energies[i] = mace.node_energies[nn];
         for (int e = mace.start[nn]; e < mace.start[nn + 1]; ++e) {
             const int j = mace.neigh_indices[e];
-            const double f0 = mace.edge_forces[3*e];
-            const double f1 = mace.edge_forces[3*e+1];
-            const double f2 = mace.edge_forces[3*e+2];
+            const double f0 = edge[3*e];
+            const double f1 = edge[3*e+1];
+            const double f2 = edge[3*e+2];
             forces[3*j] += f0;
             forces[3*j+1] += f1;
             forces[3*j+2] += f2;
@@ -198,25 +264,38 @@ double MACEFoundationCPU<Precision>::compute(int n, const double* x, const int* 
         }
     }
     std::copy(vir, vir + 6, virial);
+    mark("reduce_s");
     return energy;
 }
 
 template <class Precision>
 template <class Sh>
-void MACEFoundationCPU<Precision>::compute_node_energies_forces()
+void HostEvaluator<Precision>::compute_node_energies_forces()
 {
     // E = \sum_i E_i,  \mathbf{r}_{ij} = \mathbf{x}_j - \mathbf{x}_i,  \mathbf{F}_{ij} = -\partial E / \partial \mathbf{r}_{ij},  \bar{X} = \partial E / \partial X
     mace.template compute_first_layer<Sh>();
+    mark("first_s");
     mace.template compute_second_layer<Sh>();
+    mark("second_s");
     mace.template compute_readouts<Sh>();
+    mark("readout_s");
     mace.template reverse_second_layer<Sh>();
+    mark("reverse_second_s");
     mace.template reverse_first_layer<Sh>();
+    mark("reverse_first_s");
 }
 
 }  // namespace
 
 std::unique_ptr<Evaluator> mace_foundation_cpu(const std::string& file, const std::string& dtype, double skin)
 {
-    if (dtype == "float32") return std::make_unique<MACEFoundationCPU<float>>(file, skin);
-    return std::make_unique<MACEFoundationCPU<double>>(file, skin);
+    if (dtype == "float32") return std::make_unique<HostEvaluator<float>>(file, skin);
+    return std::make_unique<HostEvaluator<double>>(file, skin);
 }
+
+#ifdef MACE_FOUNDATION_METAL
+std::unique_ptr<Evaluator> mace_foundation_metal(const std::string& file, double skin)
+{
+    return std::make_unique<HostEvaluator<float>>(file, skin, true);
+}
+#endif

@@ -937,7 +937,11 @@ template <class Precision>
 void NequIPFoundation<Precision>::products()
 {
 #pragma omp parallel
-    for (const auto& [m, n, k, A, lda, B, C, ldc, add] : queue)
+    for (const auto& product : queue) {
+        const int m=product.m, n=product.n, k=product.k, lda=product.lda, ldc=product.ldc;
+        const auto *A=product.a, *B=product.b;
+        auto *C=product.c;
+        const bool add=product.add;
 #pragma omp for collapse(2) schedule(static) nowait
         for (int i0 = 0; i0 < m; i0 += 6)
             for (int j0 = 0; j0 < n; j0 += 16) {
@@ -957,6 +961,7 @@ void NequIPFoundation<Precision>::products()
                         std::copy_n(c[r], 16, o);
                 }
             }
+    }
     queue.clear();
 }
 

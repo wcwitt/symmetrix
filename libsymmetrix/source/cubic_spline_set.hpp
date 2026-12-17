@@ -18,6 +18,7 @@ void evaluate_derivs(double r, std::span<Precision> values, std::span<Precision>
 
 // TODO: protect this with accessor
 int num_splines;
+std::span<const Precision> coefficients() const { return c; }
 
 private:
 

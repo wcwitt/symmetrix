@@ -15,6 +15,7 @@ CubicSpline(double r_min,
 auto evaluate(double r) -> double;
 auto evaluate_deriv(double r) -> std::tuple<double,double>;
 auto evaluate_deriv_divided(double r) -> std::tuple<double,double>;
+const std::vector<double>& coefficients() const { return c; }
 
 private:
 

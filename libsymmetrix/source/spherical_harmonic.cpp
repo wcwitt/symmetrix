@@ -5,6 +5,12 @@
 #include "spherical_harmonic.hpp"
 
 std::complex<double> sph_harm(int l, int m, double polar, double azimuth) {
+#ifndef __cpp_lib_math_special_functions
+    // Apple's libc++ lacks std::assoc_legendre. Use the existing Cartesian implementation.
+    if (l < 0 || m < -l || m > l) return {};
+    const double r = std::sin(polar);
+    return sphericart_sph_harm(l, m, r * std::cos(azimuth), r * std::sin(azimuth), std::cos(polar));
+#else
     if (m >=0) {
         return std::pow(-1,m)
             * std::sqrt((2*l+1)/(4*M_PI)*std::tgamma(1+l-m)/std::tgamma(1+l+m))
@@ -16,6 +22,7 @@ std::complex<double> sph_harm(int l, int m, double polar, double azimuth) {
             * std::pow(-1,m)*std::tgamma(1+l+m)/std::tgamma(1+l-m)*std::assoc_legendre(l,-m,std::cos(polar))
             * std::exp(std::complex<double>(0,1)*double(m)*azimuth);
     }
+#endif
 }
 
 std::complex<double> sph_harm_xyz(int l, int m, double x, double y, double z) {

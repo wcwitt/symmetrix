@@ -83,6 +83,20 @@ evaluates them with the arithmetic of that pair style and a neighbor list of its
 by half of `skin`, 1 A by default), on CPUs with OpenMP threads, or on the GPU when CUDA was found at install time.
 The GPU code is built for the GPUs of the installing machine (for all major architectures, slowly, if it has none);
 elsewhere pass the architecture, e.g. `pip install ... -C cmake.define.CMAKE_CUDA_ARCHITECTURES=80`.
+
+On Apple Silicon, build with `-C cmake.define.SYMMETRIX_METAL=ON` for Metal and
+`-C cmake.define.SYMMETRIX_ACCELERATE=ON` for CPU BLAS. For example, with an exported v3 model,
+
+```python
+atoms.calc = MACEFoundation("model.json", device="metal", dtype="float32", skin=0.5)
+```
+
+For `MACEFoundation`, Metal supports the 96/0, 128/0, 128/1, 128/2, 224/2 and 256/1 presets
+(channels / hidden L) with unordered pairs, and the gated 128/1 preset with 512 node
+channels and ordered pairs. The padded first-layer basis width must be 32, 64 or 96.
+Density scaling and ZBL repulsion are supported. Unsupported configurations and
+unavailable devices raise errors.
+
 `NequIPFoundation` does the same for the models of `pair_style symmetrix/nequip/foundation`:
 ```
 from symmetrix.experimental import NequIPFoundation
@@ -97,6 +111,75 @@ atoms.info.update(charge=-1, spin=1)                       # total charge and sp
 with the arithmetic of the CPU and GPU pair styles respectively and the electrostatics of their `direct` option: k-space
 sums over the model's k-vectors, which is what PyTorch computes. The cell must be periodic in all three directions
 (box molecules), and the cost of the sums grows with the number of atoms times the cell volume. `charge` and `spin`
-arguments set the values used when `atoms.info` has none. The GPU evaluator needs a build that found CUDA (Kokkos is not
+arguments set the values used when `atoms.info` has none. The CUDA evaluator needs a build that found CUDA (Kokkos is not
 needed) and supports the tensor products of MACE-POLAR-1 only.
 `test/test_mace_polar.py` compares both with PyTorch for the model in `$SYMMETRIX_POLAR_MODEL`.
+
+### NequIP and PolarMACE on Apple Silicon
+
+The same `SYMMETRIX_METAL=ON` build includes dedicated ASE evaluators for both families.
+Use the Symmetrix v3 JSON exported for the corresponding family and elements.
+
+```python
+from symmetrix.experimental import MACEPolar, NequIPFoundation
+
+nequip = NequIPFoundation("nequip.json", device="metal", dtype="float32", skin=0.5)
+polar = MACEPolar("polar.json", device="metal", dtype="float32", charge=0, spin=1)
+```
+
+Assign one calculator to `atoms.calc`. Both provide energy, atomic energies, forces
+and fully periodic stress. Inspect `atoms.calc.evaluator.profile` after evaluation
+for command submissions, elapsed GPU time and allocation samples. Both require
+an Apple GPU with unified memory and Metal Performance Shaders. A Metal request
+fails explicitly if the build, precision or device is unsupported.
+
+* NequIP uses the existing foundation loader's restrictions, including degrees
+  up to four, one parity per degree and matrix dimensions divisible by 16.
+  It supports ZBL, partial periodicity and neighbour skin reuse. After the
+  constant-input first layer, the Metal compiler specialises the forward
+  tensor products for groups of paths sharing the same input representation.
+  Layers with identical layouts share pipelines. The profile reports the
+  total `forward_groups` and the number of unique `forward_pipelines`.
+* PolarMACE uses the existing two-update architecture with scalar and vector
+  features. Reciprocal-space electrostatics require three-dimensional periodicity.
+  The neighbour list is rebuilt on each call. The forward network carries FP32
+  rounding residuals to limit cancellation in charge and field calculations.
+  Charge and spin are inputs. External fields and dipole outputs are unsupported.
+
+#### PolarMACE projection on Metal
+
+The calculator selects a direct sum or an FFT for the forward projection of
+the reciprocal fields onto the atoms. The FFT uses a 64³ or 128³ grid and
+order-16 B-spline interpolation. The structure factors, reverse pass and
+virial still use direct sums. Both projection methods run on Metal.
+
+Automatic selection requires at least four grid samples per shortest period
+on each axis and an atom count times wavevector count of at least eight
+times the grid volume in points. Small workloads, cells outside the
+resolution range and grids exceeding device limits use direct sums.
+The profile reports `fft_grid` (0 for direct), `fft_order` and cumulative
+`fft_calls` or `direct_calls` for the methods used.
+
+To compare methods, set `SYMMETRIX_METAL_POLAR_PROJECTION` before constructing
+the calculator. The default is `auto`. Use `direct` for a reference calculation.
+Use `fft` to bypass the workload threshold. A forced FFT raises an error
+when the available grids cannot resolve the cell or exceed device limits.
+
+Tests on Apple Silicon used generated H/O models. Check a new trained export
+against CPU FP64 before using it for production trajectories.
+
+### Profiling the Metal reverse pass
+
+All three calculators use sender-ordered kernels to accumulate the feature
+gradient and the force from the same radial and angular data. The normal
+execution path uses a single command buffer. To time individual stages, set
+`SYMMETRIX_METAL_PROFILE=1` before constructing the calculator. This inserts
+additional GPU synchronization, so unset it for throughput measurements.
+
+Read cumulative seconds from `atoms.calc.evaluator.profile`. The counter
+`gpu_reverse_convolution_s` covers the fused convolution. For NequIP this
+includes every layer after the first. PolarMACE tracks charge-update field
+derivatives separately in `gpu_reverse_field_s`. MACEFoundation reports the
+preceding contraction and projection in `gpu_reverse_projection_s`. To reproduce
+the original split MACEFoundation kernel timings, explicitly set
+`SYMMETRIX_METAL_PARTS` to a receiver partition count from 1 to 16.

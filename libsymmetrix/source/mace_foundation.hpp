@@ -3,6 +3,9 @@
 #include "mace_foundation_tables.hpp"
 
 #include "nlohmann_json.hpp"
+#ifdef MACE_FOUNDATION_ACCELERATE
+#include <Accelerate/Accelerate.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -13,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -29,7 +33,8 @@ template <class T> struct Uninit : std::allocator<T> {
 using Floats = std::vector<Precision, Uninit<Precision>>;
 struct Weight { std::vector<Precision> w, tw; };
 
-MACEFoundation(const std::string& filename, const std::string& prefix);
+MACEFoundation(const std::string& filename, const std::string& prefix, bool metal = false);
+const bool metal;
 
 // Basic model information
 int num_elements;
@@ -296,8 +301,11 @@ template <class Sh> constexpr int path_key(int p, int k) {
 template <class Sh, class real> [[gnu::always_inline]] inline void stage_cs(const real* S, int i, int ne, real* cs) {
     static_for<Sh::num_terms>([&] [[gnu::always_inline]] (auto q) {
         constexpr Term t = Sh::terms[q];
-        real& c = cs[ne*path_first<Sh>(t.path) + i*path_outs<Sh>(t.path) + out_rank<Sh>(q)];
-        c = (out_term<Sh>(q) == q ? 0 : c) + real(t.cg*sh_norm(t.lm1))*S[t.lm1];
+        // Apple Clang may otherwise repeat the sparse table searches for every edge.
+        constexpr int first = path_first<Sh>(t.path), count = path_outs<Sh>(t.path), rank = out_rank<Sh>(q);
+        constexpr bool init = out_term<Sh>(q) == q;
+        real& c = cs[ne*first + i*count + rank];
+        c = (init ? 0 : c) + real(t.cg*sh_norm(t.lm1))*S[t.lm1];
     });
 }
 constexpr int EB = 8;
@@ -321,7 +329,8 @@ template <class Sh, int P, class real>
 #pragma omp simd
                     for (int w = 0; w < V; ++w) rh[m2][u*V + w] = r[w]*h[m2*C + w];
             }
-            const real* cs_i = cs + ne*path_first<Sh>(P) + i*path_outs<Sh>(P);
+            constexpr int first = path_first<Sh>(P), count = path_outs<Sh>(P);
+            const real* cs_i = cs + ne*first + i*count;
             static_for<path_outs<Sh>(P)>([&] [[gnu::always_inline]] (auto k) {
                 constexpr Term t = Sh::terms[path_out<Sh>(P, k)];
                 constexpr int m = (t.lme - Sh::lme_offset(l))/Sh::num_e(l);
@@ -469,7 +478,8 @@ template <int L, class real> inline void build_T(const real* a, real* T) {
 }  // namespace
 
 template <class Precision>
-MACEFoundation<Precision>::MACEFoundation(const std::string& filename, const std::string& prefix)
+MACEFoundation<Precision>::MACEFoundation(const std::string& filename, const std::string& prefix, bool metal)
+    : metal(metal)
 {
     load(filename, prefix);
 }
@@ -603,7 +613,8 @@ void MACEFoundation<Precision>::compute_second_layer()
 #pragma omp for schedule(dynamic, 1)
         for (int nn = 0; nn < N; ++nn) {
             const int ne = start[nn + 1] - start[nn];
-            cs.resize((long)ne*path_first<Sh>(Sh::num_paths));
+            constexpr int terms = path_first<Sh>(Sh::num_paths);
+            cs.resize((long)ne*terms);
             tb.resize(ne);
             xt.resize(ne);
             jr.resize(ne);
@@ -1293,7 +1304,7 @@ void MACEFoundation<Precision>::load(const std::string& filename, const std::str
     h = (r_cut - r_min)/K;
 
     {
-        std::vector<Precision> table((long)P*K*4*num_paths*C);
+        Floats table((long)P*K*4*num_paths*C);
         const auto& values = js.at("radial_spline_values_1");
         const auto& derivs = js.at("radial_spline_derivs_1");
         for (int p = 0; p < P; ++p)
@@ -1303,15 +1314,18 @@ void MACEFoundation<Precision>::load(const std::string& filename, const std::str
                                 table.data() + (long)p*K*4*num_paths*C);
         const long B = (long)P*K;
         const long F = (long)num_paths*C;
-        R1.resize(table.size());
+        if (metal) {
+            R1.swap(table);  // [pair, knot, coefficient, path, channel]
+        } else {
+            R1.resize(table.size());
 #pragma omp parallel for schedule(static)
-        for (long b = 0; b < B; ++b)
-            for (int k = 0; k < 4; ++k)
-                for (long f = 0; f < F; ++f) {
-                    const long w = f%C;
-                    R1[b*4*F + ((w/V*num_paths + f/C)*4 + k)*V + w%V] = table[b*4*F + k*F + f];
-                }
-
+            for (long b = 0; b < B; ++b)
+                for (int k = 0; k < 4; ++k)
+                    for (long f = 0; f < F; ++f) {
+                        const long w = f%C;
+                        R1[b*4*F + ((w/V*num_paths + f/C)*4 + k)*V + w%V] = table[b*4*F + k*F + f];
+                    }
+        }
         std::vector<Precision> w1;
         std::vector<std::array<long, 3>> blocks;
         A1_weights_offset.clear();
@@ -1498,9 +1512,23 @@ void MACEFoundation<Precision>::load(const std::string& filename, const std::str
 template <class Precision>
 void MACEFoundation<Precision>::products()
 {
+#ifdef MACE_FOUNDATION_ACCELERATE
+    // Let Accelerate schedule these products outside the OpenMP regions.
+    for (const auto& p : queue) {
+        if constexpr (std::is_same_v<Precision, float>)
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, p.m, p.n, p.k, 1, p.a, p.lda,
+                        p.b, p.n, 0, p.c, p.ldc);
+        else
+            cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, p.m, p.n, p.k, 1, p.a, p.lda,
+                        p.b, p.n, 0, p.c, p.ldc);
+    }
+#else
     constexpr int rows = sizeof(Precision) == 4 ? 6 : 3;
 #pragma omp parallel
-    for (const auto& [m, n, k, A, lda, B, C, ldc] : queue)
+    for (const auto& p : queue) {
+        const int m = p.m, n = p.n, k = p.k, lda = p.lda, ldc = p.ldc;
+        const Precision *A = p.a, *B = p.b;
+        Precision* C = p.c;
 #pragma omp for collapse(2) schedule(static) nowait
         for (int i0 = 0; i0 < m; i0 += rows)
             for (int j0 = 0; j0 < n; j0 += 16) {
@@ -1514,6 +1542,8 @@ void MACEFoundation<Precision>::products()
                         for (int j = 0; j < 16; ++j) c[r][j] += a[r][q]*b[q*16 + j];
                 for (int r = 0; r < std::min(rows, m - i0); ++r) std::copy_n(c[r], 16, C + (long)(i0 + r)*ldc + j0);
             }
+    }
+#endif
     queue.clear();
 }
 
@@ -1521,6 +1551,17 @@ template <class Precision>
 void MACEFoundation<Precision>::set_weight(Weight& W, const std::vector<Precision>& v,
                                            const std::vector<std::array<long, 3>>& blocks)
 {
+    if (metal) {
+        W.w = v;
+        return;
+    }
+#ifdef MACE_FOUNDATION_ACCELERATE
+    W.w = v;
+    W.tw.resize(v.size());
+    for (const auto& [off, rows, cols] : blocks)
+        for (long r = 0; r < rows; ++r)
+            for (long c = 0; c < cols; ++c) W.tw[off + c*rows + r] = v[off + r*cols + c];
+#else
     W.w.resize(v.size());
     W.tw.resize(v.size());
     for (const auto& [off, rows, cols] : blocks)
@@ -1529,4 +1570,5 @@ void MACEFoundation<Precision>::set_weight(Weight& W, const std::vector<Precisio
                 W.w[off + (c/16*rows + r)*16 + c%16] = v[off + r*cols + c];
                 W.tw[off + (r/16*cols + c)*16 + r%16] = v[off + r*cols + c];
             }
+#endif
 }
