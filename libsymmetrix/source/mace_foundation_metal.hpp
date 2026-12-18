@@ -5,14 +5,19 @@
 #include <memory>
 #include <string>
 
-template <class Precision> class MACEFoundation;
+template<class Precision> class MACEFoundation;
 
 namespace mace_foundation {
 
 // The host fills shared spline locations using the original double precision distances.
 // The returned edge-force storage remains valid up to the next call.
-struct MetalLocation { int knot; float t; };
-struct MetalEntry { int edge, receiver; };
+struct MetalLocation {
+    int knot;
+    float t;
+};
+struct MetalEntry {
+    int edge, receiver;
+};
 struct MetalEngine {
     const MACEFoundation<float>* reference = nullptr;
     // The sender adjacency stays valid until the next run. Reuse it to
@@ -26,4 +31,4 @@ struct MetalEngine {
 
 std::unique_ptr<MetalEngine> make_metal(MACEFoundation<float>& model, std::map<std::string, double>& profile);
 
-}  // namespace mace_foundation
+} // namespace mace_foundation

@@ -42,7 +42,8 @@ inline void harmonics(float3 u, thread float* s) {
 
 void emit_geometry(std::ostream& out) {
     out << "constant float normY[16]={";
-    for (int i=0; i<16; ++i) out << float(sh_norm(i)) << "f,";
+    for (int i = 0; i < 16; ++i)
+        out << float(sh_norm(i)) << "f,";
     out << R"MSL(};
 // Geometry follows Symmetrix's internal (z,x,y) order. Project the angular
 // derivative onto the tangent plane and restore Cartesian force order.
@@ -258,8 +259,7 @@ kernel void readout(constant Params& p, device const int* elem, device const flo
 )MSL";
 }
 
-template<class Table, int Channels>
-void emit_contraction(std::ostream& o, int layer, int outputs, bool reverse) {
+template<class Table, int Channels> void emit_contraction(std::ostream& o, int layer, int outputs, bool reverse) {
     o << "kernel void " << (reverse ? "adj" : "tree") << layer << R"MSL((
     constant Params& p, device const int* elem, device const float* input,
     device const float* weights, device float* result,
@@ -268,31 +268,31 @@ void emit_contraction(std::ostream& o, int layer, int outputs, bool reverse) {
     o << "uint id [[thread_position_in_grid]]) {\n"
       << "uint i=id/CN, k=id%CN, a=elem[i];\n"
       << "float v[" << Table::num_values << "]={};\n"
-      << "device const float* w=weights+a*" << Table::num_m*Channels << "+k;\n"
+      << "device const float* w=weights+a*" << Table::num_m * Channels << "+k;\n"
       << "for(uint j=0;j<16;++j) v[j]=input[row(j,i,p.N)*CN+k];\n";
     for (auto t : Table::b)
         o << "v[" << t.q << "]+=" << float(t.c) << "f*v[" << t.a << "]*v[" << t.b << "];\n";
     int count = outputs;
     o << "float g[" << Table::num_values << "]={};\n";
-    for (int e=0; e<Table::num_m; ++e) {
-        auto t=Table::m[e];
-        for(int j=0; j<t.n; ++j) {
+    for (int e = 0; e < Table::num_m; ++e) {
+        auto t = Table::m[e];
+        for (int j = 0; j < t.n; ++j) {
             if (reverse) {
-                o << "g[" << t.q+j << "]+=w[" << e*Channels << "]*(grad[row(" << t.o+j << ",i,p.N)*CN+k]";
-                if (!layer && t.o+j==0) o << "+scalar[id]";
+                o << "g[" << t.q + j << "]+=w[" << e * Channels << "]*(grad[row(" << t.o + j << ",i,p.N)*CN+k]";
+                if (!layer && t.o + j == 0) o << "+scalar[id]";
                 o << ");\n";
             } else {
-                o << "g[" << t.o+j << "]+=w[" << e*Channels << "]*v[" << t.q+j << "];\n";
+                o << "g[" << t.o + j << "]+=w[" << e * Channels << "]*v[" << t.q + j << "];\n";
             }
         }
     }
     if (reverse) {
-        for (int e=Table::num_b-1; e>=0; --e) {
-            auto t=Table::b[e];
-            o << "{float d=" << float(t.c) << "f*g[" << t.q << "];g[" << t.a << "]+=d*v[" << t.b
-              << "];g[" << t.b << "]+=d*v[" << t.a << "];}\n";
+        for (int e = Table::num_b - 1; e >= 0; --e) {
+            auto t = Table::b[e];
+            o << "{float d=" << float(t.c) << "f*g[" << t.q << "];g[" << t.a << "]+=d*v[" << t.b << "];g[" << t.b
+              << "]+=d*v[" << t.a << "];}\n";
         }
-        count=16;
+        count = 16;
     }
     o << "for(uint j=0;j<" << count << ";++j) result[row(j,i,p.N)*CN+k]=g[j];\n}\n";
 }
@@ -302,18 +302,17 @@ void emit_contraction(std::ostream& o, int layer, int outputs, bool reverse) {
 // visits and each lane owns its sender gradient. Successive dispatches add
 // to these same slots, with no atomics or edge-by-channel workspace.
 // Limit the live receiver adjoints and angular terms to avoid register spills.
-template<class Sh> constexpr int reverse_width = Sh::L_max==2 ? 3 : 4;
+template<class Sh> constexpr int reverse_width = Sh::L_max == 2 ? 3 : 4;
 template<class Sh> constexpr int reverse_groups(bool factored) {
-    return factored && Sh::L_max==1 ? 2 : (Sh::num_paths+reverse_width<Sh>-1)/reverse_width<Sh>;
+    return factored && Sh::L_max == 1 ? 2 : (Sh::num_paths + reverse_width<Sh> - 1) / reverse_width<Sh>;
 }
 
 enum class Pass { Forward, Receiver, Sender, Fused };
-template<class Sh>
-void emit_convolution(std::ostream& o, Pass pass, int group=0, bool factored=false) {
-    const bool fwd=pass==Pass::Forward, fused=pass==Pass::Fused;
-    const bool send=pass==Pass::Sender || fused;
-    const bool force=pass==Pass::Receiver || fused;
-    const std::string name=fused ? "reverse"+std::to_string(group) : fwd ? "phi1" : send ? "sender" : "receiver";
+template<class Sh> void emit_convolution(std::ostream& o, Pass pass, int group = 0, bool factored = false) {
+    const bool fwd = pass == Pass::Forward, fused = pass == Pass::Fused;
+    const bool send = pass == Pass::Sender || fused;
+    const bool force = pass == Pass::Receiver || fused;
+    const std::string name = fused ? "reverse" + std::to_string(group) : fwd ? "phi1" : send ? "sender" : "receiver";
     o << "kernel void " << name << R"MSL((
     constant Params& p, device const int* start, device const int2* pair,
     device const float4* geom, device const Location* loc, device const float* table,
@@ -322,16 +321,17 @@ void emit_convolution(std::ostream& o, Pass pass, int group=0, bool factored=fal
     uint i=id/C, k=id%C;
     float z[LME]={}, dh[LM]={}, x[LM];
 )MSL";
-    auto phi_index=[&](int j, const char* node) {
-        int l=0;
-        while (j>=Sh::lme_offset(l+1)) ++l;
-        o << "phi[(" << Sh::lme_offset(l) << "*p.N+" << (2*l+1)*Sh::num_e(l)
-          << "*" << node << "+" << j-Sh::lme_offset(l) << ")*C+k]";
+    auto phi_index = [&](int j, const char* node) {
+        int l = 0;
+        while (j >= Sh::lme_offset(l + 1))
+            ++l;
+        o << "phi[(" << Sh::lme_offset(l) << "*p.N+" << (2 * l + 1) * Sh::num_e(l) << "*" << node << "+"
+          << j - Sh::lme_offset(l) << ")*C+k]";
     };
-    auto load_grad=[&](const char* node) {
-        for(int j=0;j<Sh::num_lme;++j) {
+    auto load_grad = [&](const char* node) {
+        for (int j = 0; j < Sh::num_lme; ++j) {
             o << "z[" << j << "]=";
-            phi_index(j,node);
+            phi_index(j, node);
             o << ";\n";
         }
     };
@@ -357,49 +357,50 @@ void emit_convolution(std::ostream& o, Pass pass, int group=0, bool factored=fal
         float t=loc[e].t;
         device const float* tab=table+(ulong(pair[e].y)*p.K+loc[e].knot)*(4*F);
 )MSL";
-    for (int path=0;path<Sh::num_paths;++path) {
+    for (int path = 0; path < Sh::num_paths; ++path) {
         // For L=1 the ten paths split into two balanced groups by the
         // parity of the edge harmonic. Each needs derivatives for only
         // two degrees, reducing the sender graph traversal count to two.
         if (fused) {
-            int part = factored && Sh::L_max==1 ? path_l1<Sh>(path)%2 : path/reverse_width<Sh>;
-            if (part!=group) continue;
+            int part = factored && Sh::L_max == 1 ? path_l1<Sh>(path) % 2 : path / reverse_width<Sh>;
+            if (part != group) continue;
         }
-        if constexpr (Sh::L_max==2)
-            o << "{float4 q=reinterpret_cast<device const float4*>(tab)[" << Sh::C*path
+        if constexpr (Sh::L_max == 2)
+            o << "{float4 q=reinterpret_cast<device const float4*>(tab)[" << Sh::C * path
               << "+k]; float w=q.x+t*(q.y+t*(q.z+t*q.w)),dw=0;\n";
         else
-            o << "{float w=spline(tab+k+" << Sh::C*path << ",F,t), dw=0;\n";
+            o << "{float w=spline(tab+k+" << Sh::C * path << ",F,t), dw=0;\n";
         // Project the receiver adjoint once per input component. Both
         // dH and the radial derivative use this same contraction.
         if (factored) o << "float cp[LM]={};\n";
         for (auto a : Sh::terms) {
-            if (a.path!=path) continue;
-            float c=float(a.cg*sh_norm(a.lm1));
+            if (a.path != path) continue;
+            float c = float(a.cg * sh_norm(a.lm1));
             if (fwd)
                 o << "z[" << a.lme << "]+=" << c << "f*s[" << a.lm1 << "]*x[" << a.lm2 << "]*w;\n";
             else if (factored)
-                o << "{float u=" << c << "f*z[" << a.lme << "];cp[" << a.lm2 << "]=fma(u,s[" << a.lm1
-                  << "],cp[" << a.lm2 << "]);ds[" << a.lm1 << "]=fma(u,x[" << a.lm2
-                  << "]*w,ds[" << a.lm1 << "]);}\n";
+                o << "{float u=" << c << "f*z[" << a.lme << "];cp[" << a.lm2 << "]=fma(u,s[" << a.lm1 << "],cp["
+                  << a.lm2 << "]);ds[" << a.lm1 << "]=fma(u,x[" << a.lm2 << "]*w,ds[" << a.lm1 << "]);}\n";
             else if (fused)
-                o << "{float u=" << c << "f*z[" << a.lme << "],v=u*x[" << a.lm2 << "];dw+=v*s[" << a.lm1
-                  << "];ds[" << a.lm1 << "]+=v*w;dh[" << a.lm2 << "]+=u*s[" << a.lm1 << "]*w;}\n";
+                o << "{float u=" << c << "f*z[" << a.lme << "],v=u*x[" << a.lm2 << "];dw+=v*s[" << a.lm1 << "];ds["
+                  << a.lm1 << "]+=v*w;dh[" << a.lm2 << "]+=u*s[" << a.lm1 << "]*w;}\n";
             else if (send)
                 o << "dh[" << a.lm2 << "]+=" << c << "f*s[" << a.lm1 << "]*z[" << a.lme << "]*w;\n";
             else
-                o << "{float v=" << c << "f*x[" << a.lm2 << "]*z[" << a.lme << "];dw+=v*s[" << a.lm1
-                  << "];ds[" << a.lm1 << "]+=v*w;}\n";
+                o << "{float v=" << c << "f*x[" << a.lm2 << "]*z[" << a.lme << "];dw+=v*s[" << a.lm1 << "];ds[" << a.lm1
+                  << "]+=v*w;}\n";
         }
         if (factored) {
-            const int l=path_l2<Sh>(path);
-            for (int j=l*l;j<(l+1)*(l+1);++j)
-                o << "dw=fma(cp[" << j << "],x[" << j << "],dw);dh[" << j
-                  << "]=fma(cp[" << j << "],w,dh[" << j << "]);\n";
+            const int l = path_l2<Sh>(path);
+            for (int j = l * l; j < (l + 1) * (l + 1); ++j)
+                o << "dw=fma(cp[" << j << "],x[" << j << "],dw);dh[" << j << "]=fma(cp[" << j << "],w,dh[" << j
+                  << "]);\n";
         }
         if (force) {
-            if constexpr (Sh::L_max==2) o << "dr+=dw*(q.y+t*(2*q.z+t*3*q.w));\n";
-            else o << "dr+=dw*deriv(tab+k+" << Sh::C*path << ",F,t);\n";
+            if constexpr (Sh::L_max == 2)
+                o << "dr+=dw*(q.y+t*(2*q.z+t*3*q.w));\n";
+            else
+                o << "dr+=dw*deriv(tab+k+" << Sh::C * path << ",F,t);\n";
         }
         o << "}\n";
     }
@@ -410,36 +411,36 @@ void emit_convolution(std::ostream& o, Pass pass, int group=0, bool factored=fal
         o << "partial[pos]=packed_float3(v);}\n";
     }
     o << "}\n";
-    if (fwd) for(int j=0;j<Sh::num_lme;++j) {
-        phi_index(j,"i");
-        o << "=z[" << j << "];\n";
-    }
-    if (send) o << "for(uint j=0;j<LM;++j) gh[row(j,i,p.N)*C+k]"
-                << ((Sh::gated || group) ? "+=" : "=") << "dh[j];\n";
+    if (fwd)
+        for (int j = 0; j < Sh::num_lme; ++j) {
+            phi_index(j, "i");
+            o << "=z[" << j << "];\n";
+        }
+    if (send) o << "for(uint j=0;j<LM;++j) gh[row(j,i,p.N)*C+k]" << ((Sh::gated || group) ? "+=" : "=") << "dh[j];\n";
     o << "}\n";
 }
 
-template<class Sh>
-std::string metal_source(int nb, bool split, bool factored) {
-    static_assert(Sh::C%32==0 && Sh::CN%32==0);
+template<class Sh> std::string metal_source(int nb, bool split, bool factored) {
+    static_assert(Sh::C % 32 == 0 && Sh::CN % 32 == 0);
     std::ostringstream o;
     o.imbue(std::locale::classic());
-    o << "enum : unsigned { C=" << Sh::C << ", CN=" << Sh::CN << ", LM=" << Sh::num_LM
-      << ", LME=" << Sh::num_lme << ", F=" << Sh::num_paths*Sh::C << ", NB=" << nb
-      << ", GATED=" << int(Sh::gated) << ", ROWS=" << (Sh::gated ? 19 : 16) << " };\n";
+    o << "enum : unsigned { C=" << Sh::C << ", CN=" << Sh::CN << ", LM=" << Sh::num_LM << ", LME=" << Sh::num_lme
+      << ", F=" << Sh::num_paths * Sh::C << ", NB=" << nb << ", GATED=" << int(Sh::gated)
+      << ", ROWS=" << (Sh::gated ? 19 : 16) << " };\n";
     o << std::scientific << std::setprecision(9) << metal_prelude;
     emit_geometry(o);
-    for (bool reverse : {false,true}) {
-        emit_contraction<Sh,Sh::CN>(o,0,Sh::num_LM,reverse);
-        emit_contraction<Tables<0>,Sh::CN>(o,1,1,reverse);
+    for (bool reverse : {false, true}) {
+        emit_contraction<Sh, Sh::CN>(o, 0, Sh::num_LM, reverse);
+        emit_contraction<Tables<0>, Sh::CN>(o, 1, 1, reverse);
     }
-    emit_convolution<Sh>(o,Pass::Forward);
+    emit_convolution<Sh>(o, Pass::Forward);
     if (split) {
-        emit_convolution<Sh>(o,Pass::Receiver);
-        emit_convolution<Sh>(o,Pass::Sender);
+        emit_convolution<Sh>(o, Pass::Receiver);
+        emit_convolution<Sh>(o, Pass::Sender);
     } else {
-        for(int j=0;j<reverse_groups<Sh>(factored);++j) emit_convolution<Sh>(o,Pass::Fused,j,factored);
+        for (int j = 0; j < reverse_groups<Sh>(factored); ++j)
+            emit_convolution<Sh>(o, Pass::Fused, j, factored);
     }
     return o.str();
 }
-}  // namespace
+} // namespace
