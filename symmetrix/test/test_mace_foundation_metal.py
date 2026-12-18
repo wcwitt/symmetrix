@@ -92,6 +92,34 @@ def test_metal_rejects_invalid_graph(calculators):
         Atoms("H", calculator=metal).get_forces()
 
 
+def test_metal_convolution_gather(calculators, monkeypatch):
+    path = os.environ["SYMMETRIX_TEST_MP_MEDIUM"]
+    monkeypatch.delenv("SYMMETRIX_METAL_PARTS", raising=False)
+    monkeypatch.setenv("SYMMETRIX_METAL_CONVOLUTION", "classic")
+    monkeypatch.setenv("SYMMETRIX_METAL_GATHER", "0")
+    legacy = MACEFoundation(path, device="metal", dtype="float32", skin=0.5)
+    monkeypatch.setenv("SYMMETRIX_METAL_CONVOLUTION", "factored")
+    monkeypatch.setenv("SYMMETRIX_METAL_GATHER", "1")
+    candidate = MACEFoundation(path, device="metal", dtype="float32", skin=0.5)
+    assert legacy.evaluator.profile["reverse_groups"] == 3
+    assert candidate.evaluator.profile["reverse_groups"] == 2
+    unit = Atoms("SrTiO3", cell=[3.905] * 3, pbc=True, scaled_positions=[
+        (0, 0, 0), (.5, .5, .5), (.5, .5, 0), (0, .5, .5), (.5, 0, .5)])
+    a = unit.repeat((5, 5, 5))
+    a.cell[0, 2] += 0.1
+    a.rattle(0.03, seed=43)
+    for frame in (a, a[::-1], unit, a):
+        frame.calc = legacy
+        energy, forces, stress = frame.get_potential_energies(), frame.get_forces(), frame.get_stress()
+        frame.calc = candidate
+        np.testing.assert_array_equal(frame.get_potential_energies(), energy)
+        np.testing.assert_allclose(frame.get_forces(), forces, atol=1e-5, rtol=0)
+        np.testing.assert_allclose(frame.get_stress(), stress, atol=1e-6, rtol=0)
+    if int(candidate.evaluator.build_info.get("omp_max_threads", 1)) > 1:
+        assert candidate.evaluator.profile["gather_calls"] == 3
+    assert not legacy.evaluator.profile.get("gather_calls")
+
+
 @pytest.mark.parametrize("name,c,lmax,nodes,basis,density,zbl", [
     ("pretrained/mp-0-small", 128, 0, 128, 64, False, False),
     ("pretrained/mp-0-large-package", 256, 1, 256, 64, False, False),

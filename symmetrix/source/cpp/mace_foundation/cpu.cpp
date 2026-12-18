@@ -33,6 +33,8 @@ struct HostEvaluator : Evaluator {
     std::unique_ptr<mace_foundation::MetalEngine> metal;
     std::unique_ptr<HostEvaluator<float>> reference;
     std::vector<int> cnt;
+    std::vector<std::array<double, 6>> node_virial;
+    bool gather = false;
     using Clock = std::chrono::steady_clock;
     Clock::time_point last;
     void mark(const char* name) {
@@ -71,6 +73,10 @@ HostEvaluator<Precision>::HostEvaluator(const std::string& file, double skin, bo
     if constexpr (std::is_same_v<Precision, float>) {
         if (use_metal) {
             metal = mace_foundation::make_metal(mace, profile);
+#ifdef _OPENMP
+            const char* mode = std::getenv("SYMMETRIX_METAL_GATHER");
+            gather = !mode || std::string(mode) != "0";
+#endif
             const char* verify = std::getenv("SYMMETRIX_METAL_VERIFY");
             if (verify && std::string(verify) == "1") {
                 reference = std::make_unique<HostEvaluator<float>>(file, skin);
@@ -233,7 +239,50 @@ double HostEvaluator<Precision>::compute(int n, const double* x, const int* numb
         edge = mace.edge_forces.data();
     }
 
-    // forces
+    // Both paths retain FP64 geometry products and accumulation.
+    auto add_virial = [&](double* v, int e, double f0, double f1, double f2) {
+        const double dx = double(mace.geometry[4*e+1])*mace.geometry[4*e+3];
+        const double dy = double(mace.geometry[4*e+2])*mace.geometry[4*e+3];
+        const double dz = double(mace.geometry[4*e])*mace.geometry[4*e+3];
+        v[0] += dx*f0;
+        v[1] += dy*f1;
+        v[2] += dz*f2;
+        v[3] += 0.5*(dx*f1 + dy*f0);
+        v[4] += 0.5*(dx*f2 + dz*f0);
+        v[5] += 0.5*(dy*f2 + dz*f1);
+    };
+#if defined(MACE_FOUNDATION_METAL) && defined(_OPENMP)
+    if (gather && n >= 512 && omp_get_max_threads() > 1) {
+        // Each thread owns one atom at a time. The transpose from the reverse
+        // convolution gives its incoming edges, including periodic images.
+        node_virial.resize(n);
+#pragma omp parallel for schedule(static)
+        for (int nn = 0; nn < n; ++nn) {
+            double f[3] = {};
+            auto& v = node_virial[nn];
+            v.fill(0.);
+            for (int e = mace.start[nn]; e < mace.start[nn+1]; ++e) {
+                for (int d = 0; d < 3; ++d) f[d] -= edge[3*e+d];
+                add_virial(v.data(), e, edge[3*e], edge[3*e+1], edge[3*e+2]);
+            }
+            for (int q = metal->sender_start[nn]; q < metal->sender_start[nn+1]; ++q) {
+                const int e = metal->sender_edges[q].edge;
+                for (int d = 0; d < 3; ++d) f[d] += edge[3*e+d];
+            }
+            const int i = mace.atom_of_node[nn];
+            std::copy_n(f, 3, forces + 3*i);
+            if (energies) energies[i] = mace.node_energies[nn];
+        }
+        double energy = 0;
+        for (int nn = 0; nn < n; ++nn) {
+            energy += mace.node_energies[nn];
+            for (int k = 0; k < 6; ++k) virial[k] += node_virial[nn][k];
+        }
+        ++profile["gather_calls"];
+        mark("reduce_s");
+        return energy;
+    }
+#endif
     std::fill(forces, forces + 3*(long)n, 0.0);
     double energy = 0;
     double vir[6] = {};
@@ -252,15 +301,7 @@ double HostEvaluator<Precision>::compute(int n, const double* x, const int* numb
             forces[3*i] -= f0;
             forces[3*i+1] -= f1;
             forces[3*i+2] -= f2;
-            const double dx = double(mace.geometry[4*e+1])*mace.geometry[4*e+3];
-            const double dy = double(mace.geometry[4*e+2])*mace.geometry[4*e+3];
-            const double dz = double(mace.geometry[4*e])*mace.geometry[4*e+3];
-            vir[0] += dx*f0;
-            vir[1] += dy*f1;
-            vir[2] += dz*f2;
-            vir[3] += 0.5*(dx*f1 + dy*f0);
-            vir[4] += 0.5*(dx*f2 + dz*f0);
-            vir[5] += 0.5*(dy*f2 + dz*f1);
+            add_virial(vir, e, f0, f1, f2);
         }
     }
     std::copy(vir, vir + 6, virial);

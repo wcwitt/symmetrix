@@ -2,7 +2,7 @@
 
 // Runtime Metal source for a validated foundation preset. The C++ preset is the
 // single source of the CG coefficients, polynomial trees and their derivatives.
-#include "mace_foundation_tables.hpp"
+#include "mace_foundation.hpp"
 #include <iomanip>
 #include <locale>
 #include <sstream>
@@ -303,11 +303,13 @@ void emit_contraction(std::ostream& o, int layer, int outputs, bool reverse) {
 // to these same slots, with no atomics or edge-by-channel workspace.
 // Limit the live receiver adjoints and angular terms to avoid register spills.
 template<class Sh> constexpr int reverse_width = Sh::L_max==2 ? 3 : 4;
-template<class Sh> constexpr int reverse_groups = (Sh::num_paths+reverse_width<Sh>-1)/reverse_width<Sh>;
+template<class Sh> constexpr int reverse_groups(bool factored) {
+    return factored && Sh::L_max==1 ? 2 : (Sh::num_paths+reverse_width<Sh>-1)/reverse_width<Sh>;
+}
 
 enum class Pass { Forward, Receiver, Sender, Fused };
 template<class Sh>
-void emit_convolution(std::ostream& o, Pass pass, int group=0) {
+void emit_convolution(std::ostream& o, Pass pass, int group=0, bool factored=false) {
     const bool fwd=pass==Pass::Forward, fused=pass==Pass::Fused;
     const bool send=pass==Pass::Sender || fused;
     const bool force=pass==Pass::Receiver || fused;
@@ -356,17 +358,30 @@ void emit_convolution(std::ostream& o, Pass pass, int group=0) {
         device const float* tab=table+(ulong(pair[e].y)*p.K+loc[e].knot)*(4*F);
 )MSL";
     for (int path=0;path<Sh::num_paths;++path) {
-        if (fused && path/reverse_width<Sh>!=group) continue;
+        // For L=1 the ten paths split into two balanced groups by the
+        // parity of the edge harmonic. Each needs derivatives for only
+        // two degrees, reducing the sender graph traversal count to two.
+        if (fused) {
+            int part = factored && Sh::L_max==1 ? path_l1<Sh>(path)%2 : path/reverse_width<Sh>;
+            if (part!=group) continue;
+        }
         if constexpr (Sh::L_max==2)
             o << "{float4 q=reinterpret_cast<device const float4*>(tab)[" << Sh::C*path
               << "+k]; float w=q.x+t*(q.y+t*(q.z+t*q.w)),dw=0;\n";
         else
             o << "{float w=spline(tab+k+" << Sh::C*path << ",F,t), dw=0;\n";
+        // Project the receiver adjoint once per input component. Both
+        // dH and the radial derivative use this same contraction.
+        if (factored) o << "float cp[LM]={};\n";
         for (auto a : Sh::terms) {
             if (a.path!=path) continue;
             float c=float(a.cg*sh_norm(a.lm1));
             if (fwd)
                 o << "z[" << a.lme << "]+=" << c << "f*s[" << a.lm1 << "]*x[" << a.lm2 << "]*w;\n";
+            else if (factored)
+                o << "{float u=" << c << "f*z[" << a.lme << "];cp[" << a.lm2 << "]=fma(u,s[" << a.lm1
+                  << "],cp[" << a.lm2 << "]);ds[" << a.lm1 << "]=fma(u,x[" << a.lm2
+                  << "]*w,ds[" << a.lm1 << "]);}\n";
             else if (fused)
                 o << "{float u=" << c << "f*z[" << a.lme << "],v=u*x[" << a.lm2 << "];dw+=v*s[" << a.lm1
                   << "];ds[" << a.lm1 << "]+=v*w;dh[" << a.lm2 << "]+=u*s[" << a.lm1 << "]*w;}\n";
@@ -375,6 +390,12 @@ void emit_convolution(std::ostream& o, Pass pass, int group=0) {
             else
                 o << "{float v=" << c << "f*x[" << a.lm2 << "]*z[" << a.lme << "];dw+=v*s[" << a.lm1
                   << "];ds[" << a.lm1 << "]+=v*w;}\n";
+        }
+        if (factored) {
+            const int l=path_l2<Sh>(path);
+            for (int j=l*l;j<(l+1)*(l+1);++j)
+                o << "dw=fma(cp[" << j << "],x[" << j << "],dw);dh[" << j
+                  << "]=fma(cp[" << j << "],w,dh[" << j << "]);\n";
         }
         if (force) {
             if constexpr (Sh::L_max==2) o << "dr+=dw*(q.y+t*(2*q.z+t*3*q.w));\n";
@@ -399,7 +420,7 @@ void emit_convolution(std::ostream& o, Pass pass, int group=0) {
 }
 
 template<class Sh>
-std::string metal_source(int nb, bool split=false) {
+std::string metal_source(int nb, bool split, bool factored) {
     static_assert(Sh::C%32==0 && Sh::CN%32==0);
     std::ostringstream o;
     o.imbue(std::locale::classic());
@@ -417,7 +438,7 @@ std::string metal_source(int nb, bool split=false) {
         emit_convolution<Sh>(o,Pass::Receiver);
         emit_convolution<Sh>(o,Pass::Sender);
     } else {
-        for(int j=0;j<reverse_groups<Sh>;++j) emit_convolution<Sh>(o,Pass::Fused,j);
+        for(int j=0;j<reverse_groups<Sh>(factored);++j) emit_convolution<Sh>(o,Pass::Fused,j,factored);
     }
     return o.str();
 }

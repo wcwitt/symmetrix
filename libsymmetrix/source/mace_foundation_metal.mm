@@ -16,7 +16,7 @@ using Model = MACEFoundation<float>;
 using Times = std::map<std::string, double>;
 using Clock = std::chrono::steady_clock;
 struct Params { int N, T, K; float inv_h; int parts, layer; };
-struct Entry { int edge, receiver; };
+using Entry = MetalEntry;
 static_assert(sizeof(Entry)==8 && sizeof(MetalLocation)==8 && sizeof(Params)==24);
 
 [[noreturn]] void fail(const std::string& what, NSError* error = nil) {
@@ -66,6 +66,7 @@ class Engine final : public MetalEngine {
     Params p{};
     float scale;
     int threads = 64;
+    int groups = 0;
     bool profiling;
     std::vector<int> cursor;
     size_t max_bytes = 0;
@@ -201,6 +202,8 @@ class Engine final : public MetalEngine {
         transpose.reserve(device,e*sizeof(Entry));
         auto* off=offsets.data<int>();
         auto* entries=transpose.data<Entry>();
+        sender_start=off;
+        sender_edges=entries;
         std::fill_n(off,n+1,0);
         for (size_t j=0;j<e;++j) ++off[a.row_pair[2*j]+1];
         for (size_t j=1;j<=n;++j) off[j]+=off[j-1];
@@ -254,8 +257,15 @@ public:
             p.parts=std::atoi(s);
             if (p.parts<1 || p.parts>16) fail("receiver partitions must be between 1 and 16");
         }
-        stats["reverse_groups"]=p.parts ? 0 : reverse_groups<Sh>;
-        auto source=metal_source<Sh>(a.NB,p.parts!=0);
+        const char* mode=std::getenv("SYMMETRIX_METAL_CONVOLUTION");
+        const std::string choice=mode ? mode : "auto";
+        if (choice!="auto" && choice!="classic" && choice!="factored")
+            fail("SYMMETRIX_METAL_CONVOLUTION must be auto, classic or factored");
+        const bool factored=!p.parts && (choice=="factored" || (choice=="auto" && Sh::L_max==1));
+        groups=p.parts ? 0 : reverse_groups<Sh>(factored);
+        stats["reverse_groups"]=groups;
+        stats["factored_convolution"]=factored;
+        auto source=metal_source<Sh>(a.NB,p.parts!=0,factored);
         NSError* err=nil;
         auto options=[MTLCompileOptions new];
 #if __MAC_OS_X_VERSION_MIN_REQUIRED >= 150000
@@ -279,7 +289,7 @@ public:
         if (p.parts) {
             compile("receiver");
             compile("sender");
-        } else for(int j=0;j<reverse_groups<Sh>;++j)
+        } else for(int j=0;j<groups;++j)
             compile(("reverse"+std::to_string(j)).c_str());
         if constexpr (Sh::gated) {
             compile("gate_forward");
@@ -371,6 +381,7 @@ public:
 
             kernel("phi1",n*C,{&start,&pair,&geom,&loc,&radial,&H1,&scratch,&dH,&partial,&transpose});
             if (reference) check("Phi1",scratch,reference->Phi1);
+            boundary("gpu_forward_convolution_s");
             project1(a,false);
             if (scaled[1]) kernel("density_forward",n*32,{&start,&pair,&loc,&rho[1],&A1,&inv[1]});
             if constexpr (Sh::gated) gate(1,false);
@@ -395,7 +406,7 @@ public:
                 boundary("gpu_reverse_sender_s");
             } else {
                 boundary("gpu_reverse_projection_s");
-                for(int j=0;j<reverse_groups<Sh>;++j)
+                for(int j=0;j<groups;++j)
                     kernel(("reverse"+std::to_string(j)).c_str(),n*C,
                            {&offsets,&pair,&geom,&loc,&radial,&H1,&scratch,&dH,&partial,&transpose});
                 boundary("gpu_reverse_convolution_s");
