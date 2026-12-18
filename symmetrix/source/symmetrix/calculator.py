@@ -16,7 +16,6 @@ from ase.neighborlist import neighbor_list as ase_neighbor_list
 try:
     from matscipy.neighbours import neighbour_list as neighbor_list
 except ImportError:
-    logging.warning("Symmetrix using slow ase.neighborlist.neighbor_list")
     neighbor_list = ase_neighbor_list
 
 from ase.calculators.calculator import BaseCalculator, all_changes
@@ -60,6 +59,10 @@ class Symmetrix(BaseCalculator):
 
     def __init__(self, model_file, dtype="float64", use_kokkos=False, **kwargs):
         BaseCalculator.__init__(self)
+        if neighbor_list is ase_neighbor_list:
+            logging.getLogger(__name__).info(
+                "Using the ASE neighbor list (matscipy unavailable)"
+            )
         if dtype not in ["float32", "float64"]:
             raise ValueError(
                 f"Unsupported dtype '{dtype}'. Supported dtypes are 'float64' and 'float32'."

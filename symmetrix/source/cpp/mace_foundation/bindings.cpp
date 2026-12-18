@@ -179,6 +179,8 @@ PYBIND11_MODULE(_mace_foundation, m)
     py::class_<Evaluator>(m, "MACEFoundation")
         .def(py::init([](const std::string& file, const std::string& device, const std::string& dtype,
                          double skin) -> std::unique_ptr<Evaluator> {
+                 if (!std::isfinite(skin) or skin < 0)
+                     throw std::invalid_argument("skin must be a finite, nonnegative distance in angstroms");
                  if (dtype != "float64" and dtype != "float32" and dtype != "float32-mixed")
                      throw std::invalid_argument("dtype must be 'float64', 'float32' or 'float32-mixed', "
                                                  "not '" + dtype + "'");

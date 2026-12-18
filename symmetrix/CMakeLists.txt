@@ -5,13 +5,18 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 set(CMAKE_CXX_STANDARD 20)
-set(CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF CACHE BOOL "Disable IPO.")
 
-# TODO: return to this
+option(SYMMETRIX_METAL "Build the native Apple Metal ASE evaluators" OFF)
+option(SYMMETRIX_ACCELERATE "Use Apple Accelerate for MACEFoundation CPU products" OFF)
+if((SYMMETRIX_METAL OR SYMMETRIX_ACCELERATE) AND NOT APPLE)
+  message(FATAL_ERROR "SYMMETRIX_METAL and SYMMETRIX_ACCELERATE require an Apple target")
+endif()
+
 set(SYMMETRIX_KOKKOS ON CACHE BOOL "Enable Symmetrix-Kokkos.")
-set(Kokkos_ENABLE_SERIAL ON CACHE BOOL "Set Kokkos_ENABLE_CUDA.")
+set(Kokkos_ENABLE_SERIAL ON CACHE BOOL "Set Kokkos_ENABLE_SERIAL.")
 set(Kokkos_ARCH_NATIVE ON CACHE BOOL "Set Kokkos_ARCH_NATIVE.")
 set(Kokkos_ENABLE_AGGRESSIVE_VECTORIZATION ON CACHE BOOL "Set Kokkos_ENABLE_AGGRESSIVE_VECTORIZATION.")
 set(KokkosKernels_INST_DOUBLE OFF CACHE BOOL "Disable explicit instantiation of double kernels.")
@@ -52,8 +57,16 @@ endif()
 
 find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
 
-option(SYMMETRIX_METAL "Build the native Apple Metal ASE evaluators" OFF)
-option(SYMMETRIX_ACCELERATE "Use Apple Accelerate for MACEFoundation CPU products" OFF)
+if(SYMMETRIX_METAL OR SYMMETRIX_ACCELERATE)
+    foreach(dep IN ITEMS ../libsymmetrix/external/gpu-lite ../libsymmetrix/external/json
+                         ../libsymmetrix/external/sphericart external/pybind11)
+        if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${dep}/CMakeLists.txt")
+            message(FATAL_ERROR "Missing submodule ${dep}. From the repository root run "
+                "'git submodule update --init --recursive' and retry the build.")
+        endif()
+    endforeach()
+endif()
+
 # libsymmetrix compiles the PolarMACE CPU evaluator before the Python bindings.
 if(APPLE AND (SYMMETRIX_ACCELERATE OR SYMMETRIX_METAL) AND EXISTS "$ENV{CONDA_PREFIX}/lib/libomp.dylib")
     if(NOT OpenMP_ROOT)
@@ -67,14 +80,15 @@ add_subdirectory(../libsymmetrix ${CMAKE_CURRENT_BINARY_DIR}/libsymmetrix)
 add_subdirectory(external/pybind11)
 
 if(_symmetrix_conda_omp)
-    # All Python extensions must resolve the same runtime in either torch import order.
+    # Prefer the same OpenMP runtime in either torch import order. Resolve
+    # both installed and directly loaded extensions without a build-host path.
     set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
     list(PREPEND CMAKE_INSTALL_RPATH "@loader_path/../torch/lib"
-        "$ENV{CONDA_PREFIX}/lib/python${Python_VERSION_MAJOR}.${Python_VERSION_MINOR}/site-packages/torch/lib"
-        "$ENV{CONDA_PREFIX}/lib")
+        "@executable_path/../lib/python${Python_VERSION_MAJOR}.${Python_VERSION_MINOR}/site-packages/torch/lib"
+        "@loader_path/../../.." "@executable_path/../lib")
 endif()
 
-if(SYMMETRIX_METAL AND APPLE)
+if(SYMMETRIX_METAL)
     enable_language(OBJCXX)
     function(symmetrix_metal_target target)
         set_target_properties(${target} PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON)

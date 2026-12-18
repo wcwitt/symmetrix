@@ -55,6 +55,7 @@ class NequIPFoundation(BaseCalculator):
     accumulators on CPU and compensated FP32 sums on Metal. This can reduce
     throughput. CPU FP64, CUDA and the reverse kernels are unchanged.
     """
+
     implemented_properties = ["energy", "free_energy", "energies", "forces", "stress"]
 
     def __init__(self, model_file, device="cuda", dtype="float64", skin=1.0):
@@ -149,13 +150,19 @@ class MACEPolar(BaseCalculator):
             try:
                 self._skin = float(os.getenv("SYMMETRIX_METAL_POLAR_SKIN", "0"))
             except ValueError as exc:
-                raise ValueError("SYMMETRIX_METAL_POLAR_SKIN must be a distance in angstroms") from exc
+                raise ValueError(
+                    "SYMMETRIX_METAL_POLAR_SKIN must be a distance in angstroms"
+                ) from exc
             if not np.isfinite(self._skin) or self._skin < 0:
-                raise ValueError("SYMMETRIX_METAL_POLAR_SKIN must be finite and nonnegative")
+                raise ValueError(
+                    "SYMMETRIX_METAL_POLAR_SKIN must be finite and nonnegative"
+                )
             try:
                 from ._mace_polar_metal import MACEPolarMetal
             except ImportError as e:
-                raise RuntimeError("cannot load MACEPolar Metal, build with SYMMETRIX_METAL=ON") from e
+                raise RuntimeError(
+                    "cannot load MACEPolar Metal, build with SYMMETRIX_METAL=ON"
+                ) from e
             self.evaluator = MACEPolarMetal(str(model_file))
         elif device == "cuda":
             dtype = dtype or "float32"
@@ -242,10 +249,15 @@ class MACEPolar(BaseCalculator):
                 cached = None
             else:
                 delta = x - ref
-                if 4 * np.max(np.einsum("ij,ij->i", delta, delta), initial=0) >= self._skin**2:
+                if (
+                    4 * np.max(np.einsum("ij,ij->i", delta, delta), initial=0)
+                    >= self._skin**2
+                ):
                     cached = None
         if cached is None:
-            i, j, S = self._neighbor_list(x, cell, np.ones(3, dtype=bool), cutoff + self._skin)
+            i, j, S = self._neighbor_list(
+                x, cell, np.ones(3, dtype=bool), cutoff + self._skin
+            )
             i = np.asarray(i, dtype=np.int64)
             j = np.ascontiguousarray(j, dtype=np.int32)
             shifts = np.asarray(S, dtype=np.float64) @ cell

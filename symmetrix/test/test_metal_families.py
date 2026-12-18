@@ -1,4 +1,5 @@
 """Metal-only integration cases use the optional seed-42 H/O JSON and NPZ files."""
+
 import os
 from pathlib import Path
 
@@ -6,7 +7,15 @@ import numpy as np
 import pytest
 from ase import Atoms
 
-from symmetrix.experimental import MACEPolar, NequIPFoundation
+from symmetrix.experimental import MACEFoundation, MACEPolar, NequIPFoundation
+
+
+@pytest.mark.parametrize("cls", [MACEFoundation, NequIPFoundation])
+@pytest.mark.parametrize("device", ["cpu", "metal"])
+@pytest.mark.parametrize("skin", [-0.5, np.nan, np.inf])
+def test_invalid_foundation_skin(cls, device, skin):
+    with pytest.raises(ValueError, match="skin"):
+        cls("unused", device=device, dtype="float32", skin=skin)
 
 
 @pytest.mark.parametrize("cls", [MACEPolar, NequIPFoundation])
@@ -20,13 +29,20 @@ def test_metal_precision(cls, dtype):
 def inputs():
     folder = os.environ.get("SYMMETRIX_TEST_FAMILIES")
     if not folder:
-        pytest.skip("set SYMMETRIX_TEST_FAMILIES to the generated H/O fixtures on a Metal host")
+        pytest.skip(
+            "set SYMMETRIX_TEST_FAMILIES to the generated H/O fixtures on a Metal host"
+        )
     return Path(folder)
 
 
 def water(inputs, label):
     with np.load(inputs / (label + ".npz")) as data:
-        return Atoms(numbers=data["numbers"], positions=data["positions"], cell=data["cell"], pbc=True)
+        return Atoms(
+            numbers=data["numbers"],
+            positions=data["positions"],
+            cell=data["cell"],
+            pbc=True,
+        )
 
 
 @pytest.mark.parametrize("label,cls", [("S", NequIPFoundation), ("polar", MACEPolar)])
@@ -50,7 +66,7 @@ def check(atoms, cpu, metal):
     np.testing.assert_allclose(atoms.get_potential_energies(), e, rtol=0, atol=1e-5)
     np.testing.assert_allclose(atoms.get_forces(), f, rtol=0, atol=1e-3)
     np.testing.assert_allclose(atoms.get_stress(), s, rtol=0, atol=1e-4)
-    assert abs(atoms.get_potential_energy() - e.sum()) < len(e)*1e-5
+    assert abs(atoms.get_potential_energy() - e.sum()) < len(e) * 1e-5
 
 
 @pytest.mark.parametrize("label", ["S", "M", "L", "XL", "S-zbl", "polar", "polar-wide"])
@@ -63,7 +79,7 @@ def test_reference_and_resize(inputs, label, monkeypatch):
     metal = cls(path, device="metal", dtype="float32")
     check(a, cpu, metal)
     with np.load(path.with_suffix(".npz")) as data:
-        assert abs(a.get_potential_energy() - data["energy"]) < len(a)*1e-5
+        assert abs(a.get_potential_energy() - data["energy"]) < len(a) * 1e-5
         np.testing.assert_allclose(a.get_forces(), data["forces"], rtol=0, atol=1e-3)
         np.testing.assert_allclose(a.get_stress(), data["stress"], rtol=0, atol=1e-4)
     check(a.repeat((2, 1, 1)), cpu, metal)
@@ -90,14 +106,13 @@ def test_reference_and_resize(inputs, label, monkeypatch):
         stats = metal.evaluator.profile
         assert stats["forward_groups"] >= stats["layers"] - 1
         assert 0 < stats["forward_pipelines"] <= stats["forward_groups"]
-        a.positions[0, 1] += .01
+        a.positions[0, 1] += 0.01
         check(a, cpu, metal)
-        a.positions[0, 1] += .01
+        a.positions[0, 1] += 0.01
         check(a, cpu, metal)
         assert metal.evaluator.profile["rebuilds"] == 4
         isolated = Atoms("O", calculator=metal)
         np.testing.assert_array_equal(isolated.get_forces(), np.zeros((1, 3)))
-
 
 
 @pytest.mark.parametrize("label", ["polar", "polar-wide"])
@@ -111,13 +126,13 @@ def test_polar_projection_switches(inputs, label, monkeypatch):
     check(a, direct, metal)
     assert metal.evaluator.profile["fft_grid"] == 0
     b = a.repeat(3)
-    b.rattle(stdev=.005, seed=42)
+    b.rattle(stdev=0.005, seed=42)
     check(b, direct, metal)
     assert metal.evaluator.profile["fft_grid"] == 64
     assert metal.evaluator.profile["fft_order"] == 16
     assert direct.evaluator.profile["fft_grid"] == 0
     # Change fractional positions, then rotate the cell without changing its modes.
-    b.positions[0, 0] += .01
+    b.positions[0, 0] += 0.01
     check(b, direct, metal)
     b.rotate(37, (1, 2, 3), rotate_cell=True)
     check(b, direct, metal)
@@ -126,7 +141,9 @@ def test_polar_projection_switches(inputs, label, monkeypatch):
     assert metal.evaluator.profile["direct_calls"] == 2
 
 
-@pytest.mark.parametrize("projection,split", [("mesh", False), ("direct", True), ("mesh", True)])
+@pytest.mark.parametrize(
+    "projection,split", [("mesh", False), ("direct", True), ("mesh", True)]
+)
 def test_polar_mesh_and_split(inputs, monkeypatch, projection, split):
     a = water(inputs, "polar-wide")
     path = inputs / "polar-wide.json"
@@ -136,7 +153,7 @@ def test_polar_mesh_and_split(inputs, monkeypatch, projection, split):
     metal = MACEPolar(path, device="metal")
     check(a, cpu, metal)
     # Rebuild the assignment stencil while reusing the reciprocal basis.
-    a.positions[0] += a.cell[0] + [.003, -.012, .008]
+    a.positions[0] += a.cell[0] + [0.003, -0.012, 0.008]
     a.info.update(charge=-1, spin=2)
     check(a, cpu, metal)
     stats = metal.evaluator.profile
@@ -145,7 +162,7 @@ def test_polar_mesh_and_split(inputs, monkeypatch, projection, split):
     assert (stats.get("split_products", 0) > 0) == split
     assert abs(stats["total_charge"] + 1) < 1e-5
     b = a.repeat((3, 1, 1))
-    b.set_cell(b.cell.array @ [[1, .02, 0], [0, 1, 0], [0, 0, 1]], scale_atoms=True)
+    b.set_cell(b.cell.array @ [[1, 0.02, 0], [0, 1, 0], [0, 0, 1]], scale_atoms=True)
     check(b, cpu, metal)
     check(a, cpu, metal)
 
@@ -178,9 +195,12 @@ def test_polar_memory_modes(inputs, monkeypatch):
     stats = default.evaluator.profile
     assert stats["memory_level"] == 5
     assert stats["edges"] > 32768 and stats["edges"] % 32768 != 0
-    assert stats["angular_scratch_bytes"] < original.evaluator.profile["angular_scratch_bytes"]
+    assert (
+        stats["angular_scratch_bytes"]
+        < original.evaluator.profile["angular_scratch_bytes"]
+    )
     check(a, original, default)
-    large.positions[0, 0] += .003
+    large.positions[0, 0] += 0.003
     check(large, original, default)
     assert default.evaluator.profile["workspace_bytes"] == stats["workspace_bytes"]
 
@@ -193,7 +213,7 @@ def test_polar_fft_resolution(inputs, monkeypatch, projection, small_grid):
     monkeypatch.setenv("SYMMETRIX_METAL_POLAR_PROJECTION", projection)
     fft = MACEPolar(path, device="metal")
     b = a.repeat((5, 1, 1))
-    b.set_cell(b.cell.array @ [[1, .02, 0], [0, 1, 0], [0, 0, 1]], scale_atoms=True)
+    b.set_cell(b.cell.array @ [[1, 0.02, 0], [0, 1, 0], [0, 0, 1]], scale_atoms=True)
     check(b, cpu, fft)
     assert fft.evaluator.profile["fft_grid"] == 128
     check(a, cpu, fft)
@@ -202,7 +222,7 @@ def test_polar_fft_resolution(inputs, monkeypatch, projection, small_grid):
     wide.calc = fft
     with pytest.raises(RuntimeError, match="FFT grid"):
         wide.get_forces()
-    a.positions[0, 0] += .01
+    a.positions[0, 0] += 0.01
     check(a, cpu, fft)  # A failed cell change must not leave a stale reciprocal basis.
     monkeypatch.setenv("SYMMETRIX_METAL_POLAR_PROJECTION", "auto")
     auto = MACEPolar(path, device="metal")
