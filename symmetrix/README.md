@@ -97,6 +97,21 @@ channels and ordered pairs. The padded first-layer basis width must be 32, 64 or
 Density scaling and ZBL repulsion are supported. Unsupported configurations and
 unavailable devices raise errors.
 
+On Metal, the default `SYMMETRIX_METAL_CONVOLUTION=auto` uses a factored
+second-layer reverse convolution for hidden L=1. The two kernel groups cover
+even and odd edge harmonics. Within a path, the radial derivative and the
+sender gradient share a projection of the receiver adjoint. Use `classic`
+to restore the previous path groups or `factored` to test the shared
+projection on other presets. An explicit `SYMMETRIX_METAL_PARTS` selects
+the older split receiver/sender kernels and overrides this option.
+
+With OpenMP and at least 512 atoms, Metal runs can reuse the sender graph
+for a parallel FP64 force and virial reduction. Set
+`SYMMETRIX_METAL_GATHER=0` for the serial reduction. Set these options
+before constructing the calculator. Its profile includes `reverse_groups`,
+`factored_convolution` and the number of parallel reductions (`gather_calls`,
+absent until first use). Both changes can alter floating-point summation order.
+
 `NequIPFoundation` does the same for the models of `pair_style symmetrix/nequip/foundation`:
 ```
 from symmetrix.experimental import NequIPFoundation
@@ -140,15 +155,17 @@ fails explicitly if the build, precision or device is unsupported.
   tensor products for groups of paths sharing the same input representation.
   Layers with identical layouts share pipelines. The profile reports the
   total `forward_groups` and the number of unique `forward_pipelines`.
+  For stricter atomic-energy accuracy on NequIP-OAM M, L and XL use
+  `SYMMETRIX_NEQUIP_PRECISE=1` before construction on CPU FP32 or Metal.
 * PolarMACE uses the existing two-update architecture with scalar and vector
   features. Reciprocal-space electrostatics require three-dimensional periodicity.
-  The neighbour list is rebuilt on each call. The forward network carries FP32
+  The neighbour list is rebuilt on each call by default. The forward network carries FP32
   rounding residuals to limit cancellation in charge and field calculations.
   Charge and spin are inputs. External fields and dipole outputs are unsupported.
 
 #### PolarMACE projection on Metal
 
-The calculator selects a direct sum or an FFT for the forward projection of
+By default the calculator selects a direct sum or an FFT for the forward projection of
 the reciprocal fields onto the atoms. The FFT uses a 64³ or 128³ grid and
 order-16 B-spline interpolation. The structure factors, reverse pass and
 virial still use direct sums. Both projection methods run on Metal.
@@ -165,8 +182,36 @@ the calculator. The default is `auto`. Use `direct` for a reference calculation.
 Use `fft` to bypass the workload threshold. A forced FFT raises an error
 when the available grids cannot resolve the cell or exceed device limits.
 
-Tests on Apple Silicon used generated H/O models. Check a new trained export
-against CPU FP64 before using it for production trajectories.
+For a full particle-mesh calculation use `mesh`. This evaluates the structure
+factors, projection and their adjoints with the same periodic B-spline
+assignment. It differentiates the interpolant for the forces and uses its
+structure factors for the reciprocal virial. The mesh uses 32³, 64³ or
+128³ grid points with order 8, 12, 14 or 16 depending on the highest mode.
+Cells beyond that range raise an error. The dense transforms and the mesh
+have different performance crossovers. Test the following optional settings
+on your system before a long run.
+
+```bash
+export SYMMETRIX_METAL_POLAR_MPS=1
+export SYMMETRIX_METAL_POLAR_TILED=1
+export SYMMETRIX_METAL_POLAR_GROUPED=1
+export SYMMETRIX_METAL_POLAR_SKIN=0.25
+export SYMMETRIX_METAL_POLAR_PROJECTION=mesh
+```
+
+MPS uses three matrix products for wide dense layers, separating the leading
+bits and residuals. The tiled kernel shares weights across four atoms for
+eligible products outside MPS. Grouping specialises the second-layer forward
+tensor product in pairs of paths while preserving the original summation
+order. A positive skin in Å caches the candidate
+list until the cell or atom count changes or any atom moves half the skin.
+The evaluator filters by the true cutoff every step. The reciprocal basis
+is also reused at fixed cell. These optimisations preserve the ASE interface.
+
+Use fixed periodic cells for MACE-POLAR-1. A reciprocal mode entering or
+leaving the model cutoff under strain can cause an energy jump even in the
+original FP64 implementation. Compare new exports with CPU FP64 and check
+energy drift for the intended system, timestep and projection mode.
 
 ### Profiling the Metal reverse pass
 
@@ -180,6 +225,8 @@ Read cumulative seconds from `atoms.calc.evaluator.profile`. The counter
 `gpu_reverse_convolution_s` covers the fused convolution. For NequIP this
 includes every layer after the first. PolarMACE tracks charge-update field
 derivatives separately in `gpu_reverse_field_s`. MACEFoundation reports the
-preceding contraction and projection in `gpu_reverse_projection_s`. To reproduce
+preceding contraction and projection in `gpu_reverse_projection_s`. Its
+`gpu_forward_convolution_s` and `gpu_second_s` counters separate the forward
+convolution from the rest of the second layer. To reproduce
 the original split MACEFoundation kernel timings, explicitly set
 `SYMMETRIX_METAL_PARTS` to a receiver partition count from 1 to 16.
