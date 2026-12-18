@@ -1,25 +1,54 @@
-# Symmetrix
+# Symmetrix on Apple Silicon
 
-[![CI](https://github.com/wcwitt/symmetrix/actions/workflows/ci.yaml/badge.svg)](https://github.com/wcwitt/symmetrix/actions/workflows/ci.yaml?branch=main)
+This `apple-metal` branch of [Symmetrix](https://github.com/wcwitt/symmetrix)
+adds native Metal inference to three experimental ASE calculators. It also
+supports Apple Accelerate for MACE CPU calculations and LLVM OpenMP for
+multicore execution.
 
-`symmetrix` — a package for functions equivariant under:
-**translation**, **rotation**, **inversion**, and **exchange** of particles.
+**[Install on a Mac and check your first calculation](docs/apple-metal.md)** ·
+[Supported models and tuning](docs/metal-reference.md) ·
+[Tests and validation](docs/metal-validation.md)
 
------
+| Model family | ASE calculator | CPU | Apple GPU |
+|---|---|---|---|
+| MACE foundation models | `MACEFoundation` | FP32, FP64 | FP32 |
+| NequIP foundation models | `NequIPFoundation` | FP32, FP64 | FP32 |
+| PolarMACE | `MACEPolar` | FP64 | FP32, fully periodic cells |
 
-### Python package and ASE calculator
+The calculators read Symmetrix v3 JSON and return total and atomic energies,
+forces and stress for fully periodic cells. MACE and NequIP also support
+molecules and partial periodicity. Model conversion uses the original
+framework. Inference runs without PyTorch or TurboMACE.
 
-See the `symmetrix` [README](symmetrix/README.md) to build and use the Python package.
+```python
+from ase.io import read
+from symmetrix.experimental import MACEFoundation
 
-### LAMMPS integration
+atoms = read("structure.xyz")
+atoms.calc = MACEFoundation("model.json", device="metal", dtype="float32")
+energy = atoms.get_potential_energy()
+forces = atoms.get_forces()
+```
 
-See the `pair_symmetrix` [README](pair_symmetrix/README.md) for use from LAMMPS.
+Choose a compatible JSON export for the elements in your ASE `atoms`.
+The [example](symmetrix/examples/metal_smoke.py) compares CPU FP64 and
+Metal FP32 on the same structure. Check your model and system before
+production simulations. The Apple GPU implementation currently targets ASE.
 
-### Development Setup
+## Other platforms and development
 
-Use `uv` to create a virtual environment and install the package with its test dependencies:
+The project implements functions equivariant under translation, rotation,
+inversion and particle exchange. See the [Python package](symmetrix/README.md)
+for general CPU, CUDA and Kokkos instructions, and
+[the LAMMPS package](pair_symmetrix/README.md) for pair styles.
+
+### Development setup
+
+For Metal development, follow the [Mac build instructions](docs/apple-metal.md#build-from-source).
+For the default build, initialise all submodules and install the test dependencies.
 
 ```bash
+git submodule update --init --recursive
 uv venv
 source .venv/bin/activate
 uv pip install -e "./symmetrix[test]"
@@ -50,4 +79,7 @@ to maintain consistency with LAMMPS.
 
 ### Acknowledgements
 
-An early phase of this project, leading to the Kokkos-based MACE implementation, was supported by the Schmidt Sciences Virtual Institute for Scientific Software (VISS). This engagment involved key contributions from Dave Brownell and Ketan Bhardwaj of the Center for Scientific and Software Engineering at Georgia Tech.
+[TurboMACE](https://github.com/SMTG-Bham/TurboMACE) served as a design
+reference for Apple GPU execution and a performance comparison for MACE.
+
+An early phase of this project, leading to the Kokkos-based MACE implementation, was supported by the Schmidt Sciences Virtual Institute for Scientific Software (VISS). This engagement involved key contributions from Dave Brownell and Ketan Bhardwaj of the Center for Scientific and Software Engineering at Georgia Tech.
