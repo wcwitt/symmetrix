@@ -1,3 +1,4 @@
+import os
 import warnings
 
 import numpy as np
@@ -101,11 +102,22 @@ class MACEPolar(BaseCalculator):
     charge, spin: float
         Total charge and spin multiplicity used when atoms.info has no "charge" or "spin".
 
-    The cell must be periodic in all three directions. Metal chooses a direct sum or
-    an FFT for forward field projection. Set SYMMETRIX_METAL_POLAR_PROJECTION to
-    "direct" before construction to use direct sums throughout. The structure
-    factors and force calculations retain direct sums on all backends.
-    The neighbor list is built again on every call.
+    The cell must be periodic in all three directions. Metal caches the
+    reciprocal basis until the cell changes. Set the following environment
+    variables before constructing the calculator to select experimental paths.
+
+    SYMMETRIX_METAL_POLAR_PROJECTION selects "auto" (default), "direct",
+    "fft" or "mesh". Auto chooses between direct sums and an FFT for forward
+    projection only. Mesh uses a grid for structure factors and adjoints too.
+    SYMMETRIX_METAL_POLAR_TILED=1 shares dense weights across four atoms and
+    accumulates rounding residuals separately. This can slow small systems.
+    SYMMETRIX_METAL_POLAR_MPS=1 uses three split-precision matrix products
+    for eligible dense layers, taking precedence over tiling for those layers.
+    SYMMETRIX_METAL_POLAR_GROUPED=1 generates specialized kernels for the
+    second-layer forward tensor product using the model's angular couplings.
+    SYMMETRIX_METAL_POLAR_SKIN sets the neighbor skin in angstroms. A positive
+    value reuses a padded list until the cell or atom count changes or an
+    atom moves half the skin. Zero (default) rebuilds the list on every call.
     """
 
     implemented_properties = ["energy", "free_energy", "energies", "forces", "stress"]
@@ -119,6 +131,8 @@ class MACEPolar(BaseCalculator):
             stacklevel=2,
         )
         BaseCalculator.__init__(self)
+        self._skin = 0.0
+        self._candidates = None
         if device == "cpu":
             dtype = dtype or "float64"
             if dtype != "float64":
@@ -129,6 +143,12 @@ class MACEPolar(BaseCalculator):
         elif device == "metal":
             if dtype is not None and dtype != "float32":
                 raise ValueError("MACEPolar on Metal requires float32")
+            try:
+                self._skin = float(os.getenv("SYMMETRIX_METAL_POLAR_SKIN", "0"))
+            except ValueError as exc:
+                raise ValueError("SYMMETRIX_METAL_POLAR_SKIN must be a distance in angstroms") from exc
+            if not np.isfinite(self._skin) or self._skin < 0:
+                raise ValueError("SYMMETRIX_METAL_POLAR_SKIN must be finite and nonnegative")
             try:
                 from ._mace_polar_metal import MACEPolarMetal
             except ImportError as e:
@@ -210,19 +230,39 @@ class MACEPolar(BaseCalculator):
             "stress": _stress(virial, a),
         }
 
+    def _edges(self, x, cell):
+        cutoff = float(self.evaluator.r_cut)
+        cached = self._candidates
+        if cached is not None:
+            ref, box, i, j, shifts = cached
+            if x.shape != ref.shape or not np.array_equal(cell, box):
+                cached = None
+            else:
+                delta = x - ref
+                if 4 * np.max(np.einsum("ij,ij->i", delta, delta), initial=0) >= self._skin**2:
+                    cached = None
+        if cached is None:
+            i, j, S = self._neighbor_list(x, cell, np.ones(3, dtype=bool), cutoff + self._skin)
+            i = np.asarray(i, dtype=np.int64)
+            j = np.ascontiguousarray(j, dtype=np.int32)
+            shifts = np.asarray(S, dtype=np.float64) @ cell
+            if self._skin:
+                # Species are looked up on every call and never part of the list.
+                self._candidates = x.copy(), cell.copy(), i, j, shifts
+        xyz = x.take(j, axis=0) - x.take(i, axis=0) + shifts
+        r2 = np.einsum("ij,ij->i", xyz, xyz)
+        if self._skin:
+            active = np.flatnonzero(r2 < cutoff * cutoff)
+            i, j, xyz, r2 = i[active], j[active], xyz.take(active, axis=0), r2[active]
+        return i, j, xyz, np.sqrt(r2)
+
     def _compute(self, positions, node_types, cell, total_charge, total_spin):
         """energies of the nodes (eV), forces (eV/A) and virial (eV, LAMMPS order) of the atoms at positions (A)"""
         x = np.ascontiguousarray(positions, dtype=np.float64)
         cell = np.ascontiguousarray(cell, dtype=np.float64)
         node_types = np.ascontiguousarray(node_types, dtype=np.int32)
         n = len(x)
-        i, j, S = self._neighbor_list(
-            x, cell, np.ones(3, dtype=bool), float(self.evaluator.r_cut)
-        )
-        i = np.asarray(i, dtype=np.int64)
-        j = np.ascontiguousarray(j, dtype=np.int32)
-        xyz = np.ascontiguousarray(x[j] - x[i] + np.asarray(S, dtype=np.float64) @ cell)
-        r = np.sqrt(np.einsum("ij,ij->i", xyz, xyz))
+        i, j, xyz, r = self._edges(x, cell)
         num_neigh = np.bincount(i, minlength=n).astype(np.int32)
         neigh_types = np.ascontiguousarray(node_types[j])
         E = len(r)

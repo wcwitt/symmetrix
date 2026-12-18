@@ -1,8 +1,9 @@
 #include "mace_polar_metal.hpp"
 #include "mace_polar.hpp"
-#include "metal_tensor_product.hpp"
+#include "mace_polar_tensor.hpp"
 #include "mace_polar_msl.hpp"
 #include "mace_polar_compensated.hpp"
+#include "mace_polar_dense.hpp"
 #include "mace_polar_fft.hpp"
 #include "sphericart.hpp"
 
@@ -27,14 +28,18 @@ using T=Tensor*;
 using Split=std::array<float,2>;
 Split split(double x) {return {float(x),float(x-float(x))};}
 
-// Forward reciprocal projection only. The exact structure factors are
-// also consumed by the direct reverse pass and stress calculation.
+// The original FFT mode interpolates the forward fields only. Mesh also
+// evaluates structure factors and the adjoint with the same assignment.
 struct PolarProjection {
-    static constexpr int order=16;
+    static constexpr int max_order=16;
+    int order=max_order;
+    static constexpr int tile=4;
     static constexpr double pi=3.14159265358979323846;
-    enum class Mode { Auto, Direct, FFT };
+    enum class Mode { Auto, Direct, FFT, Mesh };
     Mode mode=Mode::Auto;
     Buffer index,correction,roots,reverse,grid,first,weights;
+    Buffer offsets,atoms,derivatives,transform,gradient[3],adjoint_gradient;
+    std::vector<int> cursor;
     std::vector<double> cached_cell;
     int cached_modes=0, dimension=0;
     double reciprocal[3][3]{};
@@ -44,26 +49,29 @@ struct PolarProjection {
         if(!v || std::string(v)=="auto") return;
         if(std::string(v)=="direct") mode=Mode::Direct;
         else if(std::string(v)=="fft") mode=Mode::FFT;
-        else fail("SYMMETRIX_METAL_POLAR_PROJECTION must be auto, direct or fft");
+        else if(std::string(v)=="mesh") mode=Mode::Mesh;
+        else fail("SYMMETRIX_METAL_POLAR_PROJECTION must be auto, direct, fft or mesh");
     }
+    bool mesh() const {return mode==Mode::Mesh;}
     std::string source() const {
         if(mode==Mode::Direct) return {};
-        return "\nenum { fft_order="+std::to_string(order)+" };\n"+polar_fft_source;
+        return "\nenum { fft_order="+std::to_string(max_order)+", mesh_tile="+std::to_string(tile)+" };\n"+
+               polar_fft_source+(mesh()?polar_mesh_source:"");
     }
-    int select(const MACEPolar& m,std::span<const double> cell) const {
+    int select(const MACEPolar& m,std::span<const double> cell,int& highest) const {
         // Keep at least four samples per shortest period on every axis.
         // Merely passing the Nyquist test is insufficient for interpolation.
-        int d=64;
         for(const auto& k:m.kvec) for(int i=0;i<3;++i) {
             const double* a=cell.data()+3*i;
             double h=std::inner_product(a,a+3,k.begin(),0.)/(2*pi);
             if(!std::isfinite(h) || std::abs(h-std::round(h))>1.e-7 ||
                std::abs(h)>32.5) return 0;
-            if(std::abs(h)>16.5) d=128;
+            highest=std::max(highest,int(std::abs(std::round(h))));
         }
-        return d;
+        if(mesh() && highest<=8) return 32;
+        return highest<=16?64:128;
     }
-    void set_cell(Context& ctx,const MACEPolar& m,std::span<const double> cell,int d,int sigmas) {
+    void set_cell(Context& ctx,const MACEPolar& m,std::span<const double> cell,int d,int sigmas,int highest) {
         cached_cell.clear();
         const auto* a=cell.data();
         for(int h=0;h<3;++h) {
@@ -75,6 +83,9 @@ struct PolarProjection {
         }
         // setup_kspace provides a unique half-space list. The correction
         // removes the Fourier response of the cardinal B-spline stencil.
+        // Use shorter stencils only where the first image response
+        // (h / (D - h))^order stays below the worst 16-point case.
+        if(mesh()) order=12*highest<=d?8:6*highest<=d?12:5*highest<=d?14:max_order;
         auto* idx=ctx.alloc<int>(index,2*m.kvec.size());
         auto* corr=ctx.alloc<Split>(correction,m.kvec.size());
         for(size_t j=0;j<m.kvec.size();++j) {
@@ -103,9 +114,39 @@ struct PolarProjection {
             }
         }
         ctx.alloc(grid,16LL*sigmas*d*d*d);
+        if(mesh()) {
+            auto* jac=ctx.alloc(transform,9);
+            for(int i=0;i<3;++i) for(int j=0;j<3;++j) jac[3*i+j]=float(d*reciprocal[i][j]);
+        }
         dimension=d;
         cached_modes=int(m.kvec.size());
         cached_cell.assign(cell.begin(),cell.end());
+    }
+    // Each small tile gathers exactly the atoms whose stencils intersect it.
+    // A deterministic CSR binning pass avoids scatter atomics on split floats.
+    void bin(Context& ctx,int n,const int* start) {
+        int side=dimension/tile,count=side*side*side;
+        constexpr int width=max_order/tile+1;
+        if(n>INT_MAX/(width*width*width)) fail("PolarMACE mesh assignment too large");
+        auto* off=ctx.alloc<int>(offsets,count+1);
+        std::fill_n(off,count+1,0);
+        auto visit=[&](auto add) {
+            for(int i=0;i<n;++i) {
+                int lo[3],hi[3];
+                for(int a=0;a<3;++a) {
+                    lo[a]=start[3*i+a]/tile;
+                    hi[a]=(start[3*i+a]+order-1)/tile;
+                }
+                for(int z=lo[2];z<=hi[2];++z) for(int y=lo[1];y<=hi[1];++y)
+                    for(int x=lo[0];x<=hi[0];++x)
+                        add(x%side+side*(y%side+side*(z%side)),i);
+            }
+        };
+        visit([&](int t,int) {++off[t+1];});
+        std::partial_sum(off,off+count+1,off);
+        auto* list=ctx.alloc<int>(atoms,off[count]);
+        cursor.assign(off,off+count);
+        visit([&](int t,int i) {list[cursor[t]++]=i;});
     }
     bool prepare(Context& ctx,const MACEPolar& m,int n,int sigmas,std::span<const double> cell) {
         size_t k=m.kvec.size();
@@ -114,28 +155,33 @@ struct PolarProjection {
         if(mode==Mode::Auto && n*k<8ULL*64*64*64) return false;
         bool same=k==size_t(cached_modes) && cached_cell.size()==9 &&
                   std::equal(cached_cell.begin(),cached_cell.end(),cell.begin());
-        int d=same ? dimension : select(m,cell);
+        int highest=0;
+        int d=same ? dimension : select(m,cell,highest);
         size_t points=size_t(d)*d*d,planes=4ULL*sigmas;
         if(!d || planes*points>UINT32_MAX || planes*n*32>UINT32_MAX ||
            planes*k>UINT32_MAX || ctx.max_threads("fft_axis")<128 ||
            16*planes*points>ctx.max_buffer_length()) {
-            if(mode==Mode::FFT) fail("PolarMACE FFT grid cannot resolve this cell or exceeds device limits");
+            if(mode!=Mode::Auto) fail("PolarMACE FFT grid cannot resolve this cell or exceeds device limits");
             return false;
         }
         if(mode==Mode::Auto && n*k<8*points) return false;
-        if(!same) set_cell(ctx,m,cell,d,sigmas);
+        if(!same) set_cell(ctx,m,cell,d,sigmas,highest);
 
         // Update the interpolation stencil once per geometry for all fields.
         auto* start=ctx.alloc<int>(first,3LL*n);
         auto* w=ctx.alloc<Split>(weights,3LL*n*order);
+        auto* dw=mesh()?ctx.alloc(derivatives,3LL*n*order):nullptr;
         for(int i=0;i<n;++i) for(int h=0;h<3;++h) {
             auto& b=reciprocal[h];
             double f=std::inner_product(b,b+3,m.inverted_positions.data()+3*i,0.);
+            if(!std::isfinite(f)) fail("nonfinite PolarMACE fractional coordinate");
             double x=(f-std::floor(f))*d;
             int l=int(std::floor(x));
             start[3*i+h]=(l-order/2+1+d)%d;
-            double t=x-l,coeff[order]={1-t,t};
+            double t=x-l,coeff[max_order]={1-t,t};
             for(int v=3;v<=order;++v) {
+                if(dw && v==order) for(int j=0;j<order;++j)
+                    dw[(3*i+h)*order+j]=float((j?coeff[j-1]:0.)-coeff[j]);
                 coeff[v-1]=t*coeff[v-2]/(v-1);
                 for(int j=1;j<v-1;++j)
                     coeff[v-j-1]=((t+j)*coeff[v-j-2]+(v-j-t)*coeff[v-j-1])/(v-1);
@@ -143,26 +189,57 @@ struct PolarProjection {
             }
             for(int j=0;j<order;++j) w[(3*i+h)*order+j]=split(coeff[j]);
         }
+        if(mesh()) bin(ctx,n,start);
         return true;
     }
-    void project(Context& ctx,P p,Buffer& kv,Buffer& basis,Buffer& factors,Buffer& out,
-                 Buffer& q,const Buffer* self,const Buffer* norms) {
-        size_t planes=size_t(p.c)*p.i*2;
+    void fft(Context& ctx,P p,size_t planes) {
         int d=dimension;
-        p.l=d;
-        ctx.zero(grid);
-        ctx.kernel("fft_scatter",planes*p.j,p,{&index,&correction,&kv,&basis,&factors,&grid});
         for(int stride=1;stride<=d*d;stride*=d) {
             p.k=stride;
             ctx.kernel("fft_axis",planes*d*d*d/2,p,{&grid,&roots,&reverse});
         }
-        ctx.kernel("fft_interpolate",planes*p.n*32,p,{&first,&weights,&grid,&out,&q,self,norms});
+    }
+    void structure(Context& ctx,P p,Buffer& kv,Buffer& basis,Buffer& deriv,T source,
+                   Buffer& exact,Buffer& factors) {
+        size_t planes=size_t(p.c)*p.i*2;
+        p.l=dimension; p.o=order;
+        ctx.kernel("mesh_assign",planes*p.l*p.l*p.l,p,
+                   {&first,&weights,&offsets,&atoms,&source->compensated,&source->value,&grid});
+        fft(ctx,p,planes);
+        ctx.kernel("mesh_structure",size_t(p.c)*p.j,p,
+                   {&index,&correction,&grid,&kv,&basis,&deriv,&exact,&factors});
+    }
+    void project(Context& ctx,P p,Buffer& kv,Buffer& basis,Buffer& factors,T out,
+                 T q,const Buffer* self,const Buffer* norms,int t) {
+        size_t planes=size_t(p.c)*p.i*2;
+        p.l=dimension; p.o=order;
+        ctx.zero(grid);
+        ctx.kernel("fft_scatter",planes*p.j,p,{&index,&correction,&kv,&basis,&factors,&grid});
+        fft(ctx,p,planes);
+        if(mesh()) {
+            Buffer& grad=p.m?adjoint_gradient:gradient[t];
+            ctx.alloc(grad,planes*p.n*6);
+            ctx.kernel("mesh_interpolate",planes*p.n*32,p,{&first,&weights,&grid,&out->compensated,
+                       &q->compensated,self,norms,&derivatives,&grad,&q->grad});
+        } else {
+            ctx.kernel("fft_interpolate",planes*p.n*32,p,
+                       {&first,&weights,&grid,&out->compensated,&q->compensated,self,norms});
+        }
+    }
+    void force(Context& ctx,P p,int t,Buffer& w,Buffer& forces,float scale=1.f) {
+        p.a=scale;
+        ctx.kernel("mesh_force",p.n,p,{p.m?&adjoint_gradient:&gradient[t],&w,&transform,&forces});
     }
 };
 
 struct Engine final:PolarMetal {
     PolarProjection projection;
     bool use_fft=false;
+    bool tiled=false;
+    bool split_dense=false;
+    Buffer x_low,y_low;
+    std::map<const void*,std::array<Buffer,2>> parts;
+    Vector packed_cell;
     MACEPolar model;
     Context ctx;
     Graph graph;
@@ -189,6 +266,10 @@ struct Engine final:PolarMetal {
         knots=int(m.A0_splines[0].coefficients().size()/4);
         step=(r_cut-m.radial_spline_r_min)/knots;
         profile["channels"]=C;
+        if(const char* x=std::getenv("SYMMETRIX_METAL_POLAR_TILED")) tiled=std::string(x)=="1";
+        profile["tiled"]=tiled;
+        if(const char* x=std::getenv("SYMMETRIX_METAL_POLAR_MPS")) split_dense=std::string(x)=="1";
+        profile["split_dense"]=split_dense;
         profile["edge_channels"]=EC;
         profile["field_widths"]=S;
         // Pack the same cubic coefficients used by the FP64 CPU implementation.
@@ -240,7 +321,11 @@ struct Engine final:PolarMetal {
         tp.pack(ctx,16);
         TensorShaders shaders;
         tp.specialize(shaders);
-        ctx.compile(std::string(tensor_source)+polar_struct+compensated_source+polar_source+shaders.code+projection.source());
+        if(const char* x=std::getenv("SYMMETRIX_METAL_POLAR_GROUPED"); x && std::string(x)=="1")
+            tp.forward=polar_forward(tp,shaders);
+        profile["forward_groups"]=tp.forward.size();
+        ctx.compile(std::string(tensor_source)+polar_struct+compensated_source+polar_source+shaders.code+
+                    projection.source()+(split_dense?polar_dense_source:""));
         ctx.upload<Split>(couplings,cg);
         auto* f=ctx.alloc(field_constants,8*S);
         for(int i=0;i<4*S;++i) {
@@ -288,13 +373,52 @@ struct Engine final:PolarMetal {
             {&y->compensated,compensated(w),&graph.elem});
 
     }
+    void split_product(T x,T y,const Vector& w,const Buffer& matrix,P p) {
+        // Bound each high product by 2^(2*bits) in units of the row and
+        // column scales. Even a sum of p.i such terms fits in 24 bits.
+        int bits=0;
+        while((1LL<<(2*(bits+1)))*p.i<=(1<<24)) ++bits;
+        p.c=bits;
+        auto& [hi,lo]=parts[&w];
+        if(!hi.object || !lo.object) {
+            auto* h=ctx.alloc(hi,w.size());
+            auto* l=ctx.alloc(lo,w.size());
+            for(int j=0;j<p.j;++j) {
+                double peak=0;
+                for(int k=0;k<p.i;++k) peak=std::max(peak,std::abs(w[size_t(k)*p.j+j]));
+                int exponent;
+                std::frexp(peak,&exponent);
+                double step=std::ldexp(1.,std::max(exponent-bits,-126));
+                for(int k=0;k<p.i;++k) {
+                    size_t z=size_t(k)*p.j+j;
+                    h[z]=float(std::nearbyint(w[z]/step)*step);
+                    l[z]=float(w[z]-h[z]);
+                }
+            }
+        }
+        // The rounded values are unused until round2 at the end of forward.
+        ctx.alloc(x_low,size_t(N)*p.i);
+        ctx.alloc(y_low,size_t(N)*p.j);
+        ctx.kernel("split_rows",size_t(N)*32,p,{&x->compensated,&x->value,&x_low});
+        ctx.gemm(N,p.j,p.i,x->value,0,hi,y->value,0);
+        ctx.gemm(N,p.j,p.i,x->value,0,lo,y_low,0);
+        ctx.gemm(N,p.j,p.i,x_low,0,matrix,y_low,0,false,true);
+        ctx.kernel("merge_rows",size_t(N)*p.j,p,{&y->value,&y_low,&y->compensated});
+        ++profile["split_products"];
+    }
     void product(T x,T y,const Vector& w,int a,int b,int xo=0,int yo=0) {
         if(!a || !b) return;
         if(xo+a>x->width || yo+b>y->width || w.size()!=size_t(a)*b)
             fail("invalid PolarMACE projection");
         auto* matrix=parameter(w);
-        ctx.kernel("dense2",size_t(N)*b,P{N,0,a,b,x->width,y->width,xo,yo},
-            {&x->compensated,compensated(w),&y->compensated});
+        P dims{N,0,a,b,x->width,y->width,xo,yo};
+        if(split_dense && x!=y && a>=64 && a<=(1<<24) && b>=64 && (a|b)%4==0) {
+            split_product(x,y,w,*matrix,dims);
+        } else {
+            const bool tile=tiled && N>=4 && a>=16 && b>=32 && b%32==0;
+            ctx.kernel(tile ? "dense2_tile" : "dense2",size_t(tile ? (N+3)/4 : N)*b,dims,
+                       {&x->compensated,compensated(w),&y->compensated});
+        }
         if(a>=16 && b>=16 && (a|b|x->width|y->width|xo|yo)%4==0) {
             reverse.emplace_back([=,this]{
                 ctx.gemm(N,a,b,y->grad,yo,*matrix,x->grad,xo,true,true,y->width,x->width);
@@ -425,9 +549,17 @@ struct Engine final:PolarMetal {
         bias(h1,m.skip_0,C,0,true);
         T edge=linear(h1,m.linear_up_1);
         T phi1=tensor(m.num_lme*EC);
-        ctx.kernel("tensor2",size_t(N)*tp.nf,TPParams{N,tp.nf,16,knots,0,0,1},
-             {&tp.path,&tp.term,&tp.owner,&graph.start,&graph.edges,&locations,&angles,&splines[1],
-              &edge->compensated,&phi1->compensated,&couplings});
+        TPParams params{N,tp.nf,16,knots,0,0,1};
+        if(tp.forward.empty()) {
+            ctx.kernel("tensor2",size_t(N)*tp.nf,params,
+                 {&tp.path,&tp.term,&tp.owner,&graph.start,&graph.edges,&locations,&angles,&splines[1],
+                  &edge->compensated,&phi1->compensated,&couplings});
+        } else {
+            for(const auto& group:tp.forward)
+                ctx.kernel(group.name.c_str(),size_t(N)*group.width,params,
+                     {&graph.start,&graph.edges,&locations,&angles,&splines[1],
+                      &edge->compensated,&phi1->compensated,&couplings});
+        }
         reverse.emplace_back([=,this]{tp.dispatch(ctx,graph,edge->value,phi1->grad,&edge->grad);});
         T y=scale(linear(phi1,m.linear_1_1),1);
         linear(edge,m.residual_1,y);
@@ -453,15 +585,24 @@ struct Engine final:PolarMetal {
         ctx.kernel("field_virial",K,p,{&kv,&x,&y,&virial});
     }
     void field_forward(T q,int t,T v,double coeff) {
+        ctx.boundary("gpu_other_s");
         int cols=t==2?1:2, sigmas=t==2?1:S;
         P p{N,cols,sigmas,K};
         p.a=float(coeff); p.b=float(coeff-p.a);
-        ctx.kernel("structure2",size_t(K)*cols*32,p,{&pos2,&kv2,&basis2[0],&q->compensated,
-            &exact_factors,&factors[t],&basis[0]});
-        if(use_fft) projection.project(ctx,p,kv2,basis2[t!=2],exact_factors,v->compensated,q->compensated,
-                                       compensated(model.field_self),compensated(model.field_norms));
+        if(use_fft && projection.mesh()) {
+            P density=p;
+            density.i=1;
+            projection.structure(ctx,density,kv2,basis2[0],basis[0],q,exact_factors,factors[t]);
+        } else {
+            ctx.kernel("structure2",size_t(K)*cols*32,p,{&pos2,&kv2,&basis2[0],&q->compensated,
+                &exact_factors,&factors[t],&basis[0]});
+        }
+        ctx.boundary("gpu_forward_structure_s");
+        if(use_fft) projection.project(ctx,p,kv2,basis2[t!=2],exact_factors,v,q,
+                                       compensated(model.field_self),compensated(model.field_norms),t);
         else ctx.kernel("project2",size_t(N)*sigmas*cols*32,p,{&pos2,&kv2,&basis2[t!=2],&exact_factors,
             &v->compensated,&q->compensated,compensated(model.field_self),compensated(model.field_norms)});
+        ctx.boundary("gpu_forward_projection_s");
     }
     T field(T q,int t,double coeff) {
         T v=tensor(8*S);
@@ -472,10 +613,24 @@ struct Engine final:PolarMetal {
             // Last consumer of the forward fields. Their storage now holds
             // the gradient before self-interaction subtraction.
             ctx.kernel("convert_field",size_t(N)*8,p,{&q->value,&v->value,&field_constants,&q->grad,&v->grad});
-            structure(v->value,dual[t],2,true);
-            project(dual[t],q->grad,coeff);
-            phase(dual[t],q->value,2,false,coeff);
-            phase(factors[t],v->value,2,true,coeff);
+            if(use_fft && projection.mesh()) {
+                // Differentiate the interpolation w.r.t. the receiving atoms,
+                // then transpose the assignment for the charge and source terms.
+                P a{N,2,S,K};
+                projection.force(ctx,a,t,v->value,position_force);
+                a.m=1;
+                projection.structure(ctx,a,kv2,basis2[1],basis[1],v,exact_factors,dual[t]);
+                a.i=1;
+                a.a=float(coeff); a.b=float(coeff-a.a);
+                projection.project(ctx,a,kv2,basis2[0],exact_factors,v,q,
+                                   compensated(model.field_self),compensated(model.field_norms),t);
+                projection.force(ctx,a,t,q->value,position_force);
+            } else {
+                structure(v->value,dual[t],2,true);
+                project(dual[t],q->grad,coeff);
+                phase(dual[t],q->value,2,false,coeff);
+                phase(factors[t],v->value,2,true,coeff);
+            }
             stress(dual[t],factors[t],2,coeff);
             ctx.boundary("gpu_reverse_field_s");
         });
@@ -518,28 +673,48 @@ struct Engine final:PolarMetal {
             auto& t=tensors[i];
             ctx.kernel("round2",size_t(N)*t.width,P{N},{&t.compensated,&t.value});
         }
-        phase(factors[2],rho->value,1,false,2*pref);
+        ctx.boundary("gpu_other_s");
+        if(use_fft && projection.mesh())
+            projection.force(ctx,P{N,1,1,K},2,rho->value,position_force,2.f);
+        else phase(factors[2],rho->value,1,false,2*pref);
         stress(factors[2],factors[2],1,pref);
+        ctx.boundary("gpu_reverse_field_s");
         ctx.kernel("polar_energy",size_t(N)*32,P{N,C},{&h1->value,parameter(m.readout_0),&local_energy->value,
             &electron->value,&rho->value,&psi->value,&energy,&h1->grad,&local_energy->grad,&electron->grad,&q->grad});
         return rho;
     }
     void reciprocal(std::span<const double> pos,std::span<const double> cell) {
         auto& m=model;
-        m.setup_kspace(N,pos,cell);
+        // Only inverted positions and per-atom storage change at fixed cell.
+        // Invalidate before packing so a failed allocation cannot poison reuse.
+        const bool reuse=packed_cell.size()==9 && std::equal(packed_cell.begin(),packed_cell.end(),cell.begin());
+        if(reuse) {
+            m.inverted_positions.resize(3LL*N);
+            std::transform(pos.begin(),pos.end(),m.inverted_positions.begin(),std::negate<double>{});
+        } else {
+            packed_cell.clear();
+            m.setup_kspace(N,pos,cell);
+        }
         K=int(m.kvec.size());
         profile["k_vectors"]=K;
         if(size_t(K)*S*4>INT_MAX) fail("reciprocal basis too large");
         use_fft=projection.prepare(ctx,m,N,S,cell);
+        profile["mesh"]=use_fft && projection.mesh();
         profile["fft_grid"]=use_fft ? projection.dimension : 0;
-        profile["fft_order"]=use_fft ? PolarProjection::order : 0;
+        profile["fft_order"]=use_fft ? projection.order : 0;
         ctx.upload(positions,m.inverted_positions);
         auto* pos_exact=ctx.alloc<Split>(pos2,3LL*N);
         std::transform(m.inverted_positions.begin(),m.inverted_positions.end(),pos_exact,split);
+        auto* res=ctx.alloc(pos_residual,3LL*N);
+        for(int i=0;i<3*N;++i) res[i]=pos_exact[i][1];
+        ctx.alloc(position_force,3LL*N);
+        ctx.alloc(energy,N);
+        if(reuse) {
+            ++profile["cell_reuses"];
+            return;
+        }
         auto* k_exact=ctx.alloc<Split>(kv2,4LL*K);
         ctx.alloc(exact_factors,8LL*K);
-        auto* res=ctx.alloc(pos_residual,3LL*N);
-        for(int i=0;i<3*N;++i) res[i]=split(m.inverted_positions[i])[1];
         auto* low=ctx.alloc(k_residual,3LL*K);
         float* k=ctx.alloc(kv,4LL*K);
         for(int j=0;j<K;++j) {
@@ -569,9 +744,7 @@ struct Engine final:PolarMetal {
         }
         ctx.alloc(factors[2],8LL*K);
         ctx.alloc(virial,6LL*K);
-        ctx.alloc(position_force,3LL*N);
-
-        ctx.alloc(energy,N);
+        packed_cell.assign(cell.begin(),cell.end());
     }
     void prepare(std::span<const int> types,std::span<const int> counts,std::span<const int> senders,
                  std::span<const int> neighbors,std::span<const double> xyz,std::span<const double> r) {
@@ -628,6 +801,7 @@ struct Engine final:PolarMetal {
             ctx.begin();
             for(auto* b:{&graph.force,&position_force,&virial}) ctx.zero(*b);
             auto [h1,h2]=local();
+            ctx.boundary("gpu_local_forward_s");
             T rho=charges(h1,h2,charge,spin);
             for(auto it=reverse.rbegin();it!=reverse.rend();++it) (*it)();
             ctx.finish("polar_gpu_s");

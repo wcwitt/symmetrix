@@ -126,22 +126,49 @@ def test_polar_projection_switches(inputs, label, monkeypatch):
     assert metal.evaluator.profile["direct_calls"] == 2
 
 
-def test_polar_fft_resolution(inputs, monkeypatch):
+@pytest.mark.parametrize("projection,split", [("mesh", False), ("direct", True), ("mesh", True)])
+def test_polar_mesh_and_split(inputs, monkeypatch, projection, split):
+    a = water(inputs, "polar-wide")
+    path = inputs / "polar-wide.json"
+    cpu = MACEPolar(path, device="cpu")
+    monkeypatch.setenv("SYMMETRIX_METAL_POLAR_PROJECTION", projection)
+    monkeypatch.setenv("SYMMETRIX_METAL_POLAR_MPS", str(int(split)))
+    metal = MACEPolar(path, device="metal")
+    check(a, cpu, metal)
+    # Rebuild the assignment stencil while reusing the reciprocal basis.
+    a.positions[0] += a.cell[0] + [.003, -.012, .008]
+    a.info.update(charge=-1, spin=2)
+    check(a, cpu, metal)
+    stats = metal.evaluator.profile
+    assert stats["mesh"] == int(projection == "mesh")
+    assert stats["cell_reuses"] == 1
+    assert (stats.get("split_products", 0) > 0) == split
+    assert abs(stats["total_charge"] + 1) < 1e-5
+    b = a.repeat((3, 1, 1))
+    b.set_cell(b.cell.array @ [[1, .02, 0], [0, 1, 0], [0, 0, 1]], scale_atoms=True)
+    check(b, cpu, metal)
+    check(a, cpu, metal)
+
+
+@pytest.mark.parametrize("projection,small_grid", [("fft", 64), ("mesh", 32)])
+def test_polar_fft_resolution(inputs, monkeypatch, projection, small_grid):
     a = water(inputs, "polar")
     path = inputs / "polar.json"
     cpu = MACEPolar(path, device="cpu")
-    monkeypatch.setenv("SYMMETRIX_METAL_POLAR_PROJECTION", "fft")
+    monkeypatch.setenv("SYMMETRIX_METAL_POLAR_PROJECTION", projection)
     fft = MACEPolar(path, device="metal")
     b = a.repeat((5, 1, 1))
     b.set_cell(b.cell.array @ [[1, .02, 0], [0, 1, 0], [0, 0, 1]], scale_atoms=True)
     check(b, cpu, fft)
     assert fft.evaluator.profile["fft_grid"] == 128
     check(a, cpu, fft)
-    assert fft.evaluator.profile["fft_grid"] == 64
+    assert fft.evaluator.profile["fft_grid"] == small_grid
     wide = a.repeat((9, 3, 2))
     wide.calc = fft
     with pytest.raises(RuntimeError, match="FFT grid"):
         wide.get_forces()
+    a.positions[0, 0] += .01
+    check(a, cpu, fft)  # A failed cell change must not leave a stale reciprocal basis.
     monkeypatch.setenv("SYMMETRIX_METAL_POLAR_PROJECTION", "auto")
     auto = MACEPolar(path, device="metal")
     check(wide, cpu, auto)

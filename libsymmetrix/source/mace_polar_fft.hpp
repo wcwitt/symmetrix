@@ -76,4 +76,108 @@ kernel void fft_interpolate(constant P& p,device const int* first,device const f
     }
 }
 )MSL";
+
+// The mesh path uses the same stencil for particle assignment and interpolation.
+// Both transforms use the positive exponent. Sampling the negative mode during
+// unpacking gives the negative exponent needed for the structure factors.
+constexpr const char* polar_mesh_source=R"MSL(
+kernel void mesh_assign(constant P& p,device const int* first,device const float2* weights,
+    device const int* offset,device const int* atoms,device const float2* q,
+    device const float* dual,device float4* grid,uint id [[thread_position_in_grid]]) {
+    uint D=p.l,mask=D-1,x=id&mask,y=(id/D)&mask,z=(id/(D*D))&mask;
+    uint h=id/(D*D*D),s=h%p.i,c=(h/p.i)%p.c,l=2*(h/(p.i*p.c));
+    uint tile=x/mesh_tile+(D/mesh_tile)*(y/mesh_tile+(D/mesh_tile)*(z/mesh_tile));
+    float4 sum=0;
+    for(int j=offset[tile];j<offset[tile+1];++j) {
+        uint i=atoms[j],a=(x-first[3*i])&mask,b=(y-first[3*i+1])&mask,d=(z-first[3*i+2])&mask;
+        if(max(a,max(b,d))>=p.o) continue;
+        device const float2* w=weights+3*i*p.o;
+        float2 t=times2(w[a],times2(w[p.o+b],w[2*p.o+d]));
+        uint u=((4*i+l)*p.c+c)*p.i+s,v=u+p.c*p.i;
+        float2 re=p.m?scalar(dual[u]):q[u],im=p.m?scalar(dual[v]):q[v];
+        sum=complex_add2(sum,float4(times2(t,re),times2(t,im)));
+    }
+    grid[id]=sum;
+}
+kernel void mesh_structure(constant P& p,device const int2* idx,device const float2* corr,
+    device const float4* grid,device const float2* kv,device const float2* basis,
+    device const float4* deriv,device float4* exact,device float2* factors,
+    uint j [[thread_position_in_grid]]) {
+    uint k=j/p.c,c=j%p.c,D=p.l;
+    float4 sum=0;
+    float2 sigma=0,d[3]={};
+    for(uint l=0;l<4;l+=2) for(uint s=0;s<p.i;++s) {
+        uint base=((l/2*p.c+c)*p.i+s)*D*D*D;
+        float4 neg=grid[base+idx[k].y],pos=grid[base+idx[k].x]*float4(1,1,-1,-1);
+        float4 a=.5f*complex_add2(neg,pos),b=.5f*complex_add2(neg,-pos);
+        for(uint r=0;r<2;++r) {
+            uint lm=l+r,t=(4*k+lm)*p.i+s;
+            // The sine channel contributes i times the second real field,
+            // cancelling the -i in unpacking. Dipoles use imaginary bases.
+            float4 f=r?b:(l?float4(-a.zw,a.xy):a);
+            float2 weight=times2(corr[k],basis[t]);
+            float4 term=float4(times2(weight,f.xy),times2(weight,f.zw));
+            sum=complex_add2(sum,term);
+            sigma+=deriv[t].w*term.xz;
+            if(lm) d[lm%3]+=deriv[t].z*corr[k].x*f.xz;
+        }
+    }
+    exact[j]=sum;
+    factors[4*j]=sum.xz;
+    for(uint a=0;a<3;++a) factors[4*j+1+a]=d[a]-kv[4*k+a].x*sigma;
+}
+// Gather field values and their three derivatives in grid coordinates.
+// Order-p weights and the adjacent order-(p-1) differences come from one
+// recurrence. The derivative here is of the interpolant actually evaluated.
+kernel void mesh_interpolate(constant P& p,device const int* first,device const float2* weights,
+    device const float4* grid,device float2* out,device const float2* q,device const float2* self_term,
+    device const float2* norms,device const float* dw,device packed_float3* grad,
+    device float* dq,uint id [[thread_position_in_grid]]) {
+    uint D=p.l,i=(id/32)%p.n,h=(id/32)/p.n,s=h%p.i,c=(h/p.i)%p.c,l=2*(h/(p.i*p.c));
+    uint x0=first[3*i],y0=first[3*i+1],z0=first[3*i+2];
+    float4 sum=0;
+    float2 gx=0,gy=0,gz=0;
+    for(uint step=id%32;step<p.o*p.o;step+=32) {
+        uint y=step%p.o,z=step/p.o;
+        uint base=h*D*D*D+D*(((y+y0)&(D-1))+D*((z+z0)&(D-1)));
+        float4 sx=0;
+        float2 dx=0;
+        for(uint x=0;x<p.o;++x) {
+            float4 node=grid[base+((x+x0)&(D-1))];
+            uint a=3*i*p.o+x;
+            float2 w=weights[a];
+            sx=complex_add2(sx,float4(times2(w,node.xy),times2(w,node.zw)));
+            dx+=dw[a]*node.xz;
+        }
+        uint b=(3*i+1)*p.o+y,d=(3*i+2)*p.o+z;
+        float2 w=times2(weights[b],weights[d]);
+        sum=complex_add2(sum,float4(times2(w,sx.xy),times2(w,sx.zw)));
+        gx+=w.x*dx;
+        gy+=dw[b]*weights[d].x*sx.xz;
+        gz+=weights[b].x*dw[d]*sx.xz;
+    }
+    gx=simd_sum(gx);gy=simd_sum(gy);gz=simd_sum(gz);
+    for(uint r=0;r<2;++r) {
+        uint x=(4*i+l+r)*p.c+c,t=(l+r)*p.i+s;
+        float2 y=times2(float2(p.a,p.b),reduce2(r?sum.zw:sum.xy));
+        if(id%32==0) {
+            grad[x*p.i+s]=packed_float3(p.a*float3(gx[r],gy[r],gz[r]));
+            if(p.m) dq[x]+=y.x;
+            else {
+                if(p.c==2) y=times2(plus2(y,-times2(self_term[t],q[x])),inv2(norms[t]));
+                out[x*p.i+s]=y;
+            }
+        }
+    }
+}
+kernel void mesh_force(constant P& p,device const packed_float3* grad,device const float* w,
+    device const packed_float3* reciprocal,device packed_float3* forces,uint i [[thread_position_in_grid]]) {
+    float3 g=0;
+    for(uint j=i*p.c*4*p.i;j<(i+1)*p.c*4*p.i;++j) g+=float3(grad[j])*w[j];
+    float3 f=0;
+    for(uint j=0;j<3;++j) f+=g[j]*float3(reciprocal[j]);
+    // The positions are inverted, so +dE/dx already has the sign of a force.
+    forces[i]=packed_float3(float3(forces[i])+p.a*f);
+}
+)MSL";
 } // namespace symmetrix_metal

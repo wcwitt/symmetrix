@@ -45,6 +45,30 @@ kernel void dense2(constant P& p,device const float2* x,device const float2* w,d
     for(int q=0;q<p.i;++q) v=plus2(v,times2(x[i*p.k+p.m+q],w[q*p.j+k]));
     y[b]=v;
 }
+// Four atoms share a weight. Accumulate the two_sum and FMA residuals
+// separately, then renormalize once per dot product.
+kernel void dense2_tile(constant P& p,device const float2* x,device const float2* w,device float2* y,
+                        uint id [[thread_position_in_grid]]) {
+    uint i=4*(id/p.j),k=id%p.j,b=i*p.l+p.o+k;
+    float2 v[4];
+    uint base[4];
+    for(uint r=0;r<4;++r) {
+        v[r]=i+r<uint(p.n) ? y[b+r*p.l] : float2(0);
+        base[r]=min(i+r,uint(p.n-1))*p.k+p.m;
+    }
+    for(int q=0;q<p.i;++q) {
+        float2 t=w[q*p.j+k];
+        for(uint r=0;r<4;++r) {
+            float2 u=x[base[r]+q];
+            float h=u.x*t.x;
+            float2 s=two_sum(v[r].x,h);
+            v[r].x=s.x;
+            v[r].y+=s.y+(fma(u.x,t.x,-h)+(u.y*t.x+u.x*t.y));
+        }
+    }
+    for(uint r=0;r<4;++r)
+        if(i+r<uint(p.n)) y[b+r*p.l]=two_sum(v[r].x,v[r].y);
+}
 kernel void bias2(constant P& p,device float2* y,device const float2* b,device const int* types,
                   uint id [[thread_position_in_grid]]) {
     uint i=id/p.c,k=id%p.c,a=i*p.i+p.j+k;
