@@ -15,6 +15,9 @@
 // clang-format off
 #ifdef SYMMETRIX_KSPACE
 PairStyle(symmetrix/mace/polar,PairSymmetrixMACEPolar);
+#ifdef SYMMETRIX_METAL
+PairStyle(symmetrix/mace/polar/metal,PairSymmetrixMACEPolarMetal);
+#endif
 #endif
 // clang-format on
 #else
@@ -27,6 +30,11 @@ PairStyle(symmetrix/mace/polar,PairSymmetrixMACEPolar);
 
 #include "lmpfftsettings.h"
 #include "mace_polar.hpp"
+#ifdef SYMMETRIX_METAL
+#include "mace_polar_metal.hpp"
+#endif
+
+#include <map>
 
 namespace LAMMPS_NS {
 
@@ -41,6 +49,7 @@ class PairSymmetrixMACEPolar : public Pair {
   void coeff(int, char **) override;
   double init_one(int, int) override;
   void init_style() override;
+  void *extract(const char *, int &) override;
   int pack_forward_comm(int, int *, double *, int, int *) override;
   void unpack_forward_comm(int, int, double *) override;
   int pack_reverse_comm(int, int, double *) override;
@@ -58,6 +67,15 @@ class PairSymmetrixMACEPolar : public Pair {
   int order;
   bool direct;
   bool grid = false;
+  bool on_metal = false;
+  double cutoff = 0.0;
+  std::map<std::string, double> profile;
+#ifdef SYMMETRIX_METAL
+  std::unique_ptr<PolarMetal> metal;
+  std::vector<double> energies, edge_force, position_force;
+  std::array<double, 6> metal_virial;
+#endif
+  std::vector<int> owner, offsets;
 
   std::vector<double> H1e, H1e_adj;
 
@@ -127,6 +145,16 @@ class PairSymmetrixMACEPolar : public Pair {
   void bilinear(const Basis &, const Basis &, int, double, const double *, const double *, double *, double *,
                 double *, double *, int);
 };
+
+#ifdef SYMMETRIX_METAL
+class PairSymmetrixMACEPolarMetal : public PairSymmetrixMACEPolar {
+ public:
+  explicit PairSymmetrixMACEPolarMetal(class LAMMPS *lmp) : PairSymmetrixMACEPolar(lmp)
+  {
+    on_metal = true;
+  }
+};
+#endif
 }    // namespace LAMMPS_NS
 
 #endif

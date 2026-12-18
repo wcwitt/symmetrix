@@ -1,5 +1,6 @@
 # Running Symmetrix on Apple Silicon
 
+For native LAMMPS simulations, see the [LAMMPS guide](lammps-apple.md).
 Use this guide for the `apple-metal` branch of the ASE package. You need
 an Apple Silicon Mac, the Xcode Command Line Tools and an arm64 Conda
 installation. Check that `uname -m` prints `arm64` and that

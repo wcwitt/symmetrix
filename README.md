@@ -1,11 +1,12 @@
 # Symmetrix on Apple Silicon
 
 This `apple-metal` branch of [Symmetrix](https://github.com/wcwitt/symmetrix)
-adds native Metal inference to three experimental ASE calculators. It also
-supports Apple Accelerate for MACE CPU calculations and LLVM OpenMP for
-multicore execution.
+adds native Metal inference to ASE and LAMMPS for MACE, NequIP and PolarMACE.
+It also supports Apple Accelerate for MACE CPU calculations and LLVM OpenMP
+for multicore execution.
 
-**[Install on a Mac and check your first calculation](docs/apple-metal.md)** ·
+**[Run with ASE](docs/apple-metal.md)** ·
+**[Build and run LAMMPS](docs/lammps-apple.md)** ·
 [Supported models and tuning](docs/metal-reference.md) ·
 [Tests and validation](docs/metal-validation.md)
 
@@ -33,7 +34,13 @@ forces = atoms.get_forces()
 Choose a compatible JSON export for the elements in your ASE `atoms`.
 The [example](symmetrix/examples/metal_smoke.py) compares CPU FP64 and
 Metal FP32 on the same structure. Check your model and system before
-production simulations. The Apple GPU implementation currently targets ASE.
+production simulations.
+
+For LAMMPS, use one MPI rank and select the Metal pair style explicitly.
+The [SrTiO₃](pair_symmetrix/examples/in.sto) and
+[water](pair_symmetrix/examples/in.water) inputs run directly with the
+[native executable](docs/lammps-apple.md). PolarMACE requires KSPACE and
+fully periodic cells. Use fixed cells for PolarMACE simulations.
 
 ## Other platforms and development
 
