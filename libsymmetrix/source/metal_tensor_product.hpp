@@ -19,6 +19,14 @@ struct TPParams { int n, nf, ny, knots, first, stripes; float inv_h; };
 constexpr const char* tensor_source=R"metal(
 #include <metal_stdlib>
 using namespace metal;
+#ifdef TP_COMPENSATED
+// Kahan summation requires the safe math mode set by the Metal context.
+inline void tp_add(thread float& sum,thread float& correction,float term) {
+    float v=term-correction,next=sum+v;
+    correction=(next-sum)-v;
+    sum=next;
+}
+#endif
 struct PathSpec {
     int channels, weight, xbase, xstride, nx, base, stride, column, step, rows, begin, end;
 };
@@ -38,6 +46,9 @@ kernel void tensor_forward(constant TPParams& p, device const PathSpec* paths,
     PathSpec a=paths[owner[f]];
     uint k=f-a.weight;
     float sum[9]={};
+#ifdef TP_COMPENSATED
+    float correction[9]={};
+#endif
     for(int e=start[i];e<start[i+1];++e) {
         int4 edge=edges[e];
         float r=eval_r(radial[radial_index(p,edge,f)],geom[e].w);
@@ -45,7 +56,11 @@ kernel void tensor_forward(constant TPParams& p, device const PathSpec* paths,
         for(int t=a.begin;t<a.end;++t) {
             Coupling c=terms[t];
             float v=p.first ? 1.f : X[x+c.x*a.channels];
+#ifdef TP_COMPENSATED
+            tp_add(sum[c.out],correction[c.out],r*v*(Y[e*p.ny+c.y].w*c.c));
+#else
             sum[c.out]+=r*v*(Y[e*p.ny+c.y].w*c.c);
+#endif
         }
     }
     uint o=a.base*p.n+i*a.stride+a.column+k;
@@ -134,7 +149,7 @@ struct TensorProduct {
     int stripes=0;
     // Each path owns its columns, so groups can write the same projection
     // buffer without atomics. Unroll the couplings but keep the edge order.
-    std::string forward_kernel(std::span<const PathSpec> seq,int width) const {
+    std::string forward_kernel(std::span<const PathSpec> seq,int width,bool compensated) const {
         const auto& input=seq.front();
         int rows=0;
         for(const auto& a:seq) rows+=a.rows;
@@ -147,8 +162,9 @@ struct TensorProduct {
 )metal";
         s<<"    constexpr uint W="<<width<<", C="<<input.channels<<";\n"
          <<"    uint i=id/W, k=id%W; if(k>=C) return;\n"
-         <<"    float z["<<rows<<"]={};\n"
-         <<"    for(int e=start[i];e<start[i+1];++e) {\n"
+         <<"    float z["<<rows<<"]={};\n";
+        if(compensated) s<<"    float correction["<<rows<<"]={};\n";
+        s<<"    for(int e=start[i];e<start[i+1];++e) {\n"
          <<"        int4 edge=edges[e]; uint y=e*p.ny;\n"
          <<"        uint x="<<input.xbase<<"*p.n+edge.y*"<<input.xstride<<"+k;\n";
         rows=0;
@@ -156,8 +172,10 @@ struct TensorProduct {
             s<<"        {float r=eval_r(radial[radial_index(p,edge,"<<a.weight<<"+k)],geom[e].w);\n";
             for(int t=a.begin;t<a.end;++t) {
                 auto c=terms[t];
-                s<<"         z["<<rows+c.out<<"]+=r*X[x+"<<c.x*a.channels<<"]*(Y[y+"
-                 <<c.y<<"].w*"<<c.c<<"f);\n";
+                if(compensated) s<<"         tp_add(z["<<rows+c.out<<"],correction["<<rows+c.out<<"],";
+                else s<<"         z["<<rows+c.out<<"]+=";
+                s<<"r*X[x+"<<c.x*a.channels<<"]*(Y[y+"<<c.y<<"].w*"<<c.c<<"f)"
+                 <<(compensated ? ");\n" : ";\n");
             }
             s<<"        }\n";
             rows+=a.rows;
@@ -173,7 +191,7 @@ struct TensorProduct {
         s<<"}\n";
         return s.str();
     }
-    void specialize(TensorShaders& shaders,bool specialize_forward=false) {
+    void specialize(TensorShaders& shaders,bool specialize_forward=false,bool compensated=false) {
         std::map<std::tuple<int,int,int,int>,std::vector<PathSpec>> inputs;
         for(const auto& a:paths) inputs[{a.xbase,a.xstride,a.nx,a.channels}].push_back(a);
         for(const auto& [input,seq]:inputs) {
@@ -234,7 +252,7 @@ struct TensorProduct {
                 reverse.push_back({shaders.add("reverse_",s.str()),width});
                 if(specialize_forward) {
                     auto paths=std::span(seq).subspan(first,last-first);
-                    forward.push_back({shaders.add("forward_",forward_kernel(paths,width)),width});
+                    forward.push_back({shaders.add("forward_",forward_kernel(paths,width,compensated)),width});
                 }
                 first=last;
             }

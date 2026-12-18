@@ -52,21 +52,34 @@ endif()
 
 find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
 
+option(SYMMETRIX_METAL "Build the native Apple Metal ASE evaluators" OFF)
+option(SYMMETRIX_ACCELERATE "Use Apple Accelerate for MACEFoundation CPU products" OFF)
+# libsymmetrix compiles the PolarMACE CPU evaluator before the Python bindings.
+if(APPLE AND (SYMMETRIX_ACCELERATE OR SYMMETRIX_METAL) AND EXISTS "$ENV{CONDA_PREFIX}/lib/libomp.dylib")
+    if(NOT OpenMP_ROOT)
+        set(OpenMP_ROOT "$ENV{CONDA_PREFIX}")
+    endif()
+    set(_symmetrix_conda_omp ON)
+endif()
+
 add_subdirectory(../libsymmetrix ${CMAKE_CURRENT_BINARY_DIR}/libsymmetrix)
 
 add_subdirectory(external/pybind11)
 
-option(SYMMETRIX_METAL "Build the native Apple Metal ASE evaluators" OFF)
+if(_symmetrix_conda_omp)
+    # All Python extensions must resolve the same runtime in either torch import order.
+    set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
+    list(PREPEND CMAKE_INSTALL_RPATH "@loader_path/../torch/lib"
+        "$ENV{CONDA_PREFIX}/lib/python${Python_VERSION_MAJOR}.${Python_VERSION_MINOR}/site-packages/torch/lib"
+        "$ENV{CONDA_PREFIX}/lib")
+endif()
+
 if(SYMMETRIX_METAL AND APPLE)
     enable_language(OBJCXX)
     function(symmetrix_metal_target target)
         set_target_properties(${target} PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON)
         target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
         target_link_libraries(${target} PRIVATE "-framework Metal" "-framework MetalPerformanceShaders" "-framework Foundation")
-        if(EXISTS "$ENV{CONDA_PREFIX}/lib/libomp.dylib")
-            set_target_properties(${target} PROPERTIES BUILD_WITH_INSTALL_RPATH ON
-                INSTALL_RPATH "@loader_path/../torch/lib;$ENV{CONDA_PREFIX}/lib/python${Python_VERSION_MAJOR}.${Python_VERSION_MINOR}/site-packages/torch/lib;$ENV{CONDA_PREFIX}/lib")
-        endif()
     endfunction()
 endif()
 add_subdirectory(source/cpp/mace_foundation)

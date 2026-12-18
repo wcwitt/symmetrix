@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -15,7 +16,12 @@ namespace {
 
 template <typename Precision>
 struct NequIPHost : Evaluator {
-    NequIPHost(const std::string& file, double skin) : nequip(file, "NequIPFoundation: "), skin(skin) {}
+    NequIPHost(const std::string& file, double skin) : nequip(file, "NequIPFoundation: "), skin(skin)
+    {
+        const char* value = std::getenv("SYMMETRIX_NEQUIP_PRECISE");
+        nequip.precise = std::is_same_v<Precision, float> && value && std::string(value) == "1";
+        profile["precise"] = nequip.precise;
+    }
     std::unique_ptr<NequIPMetal> metal;
     double compute(int n, const double* pos, const int* numbers, const double* cell, const bool* pbc,
                    double* forces, double* virial, double* energies) override;

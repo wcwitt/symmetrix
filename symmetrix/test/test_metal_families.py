@@ -72,8 +72,12 @@ def test_reference_and_resize(inputs, label, monkeypatch):
     if cls is MACEPolar:
         a.info.update(charge=-1, spin=2)
         check(a, cpu, metal)
+        for key in ("total_charge", "rounded_total_charge"):
+            assert abs(metal.evaluator.profile[key] + 1) < 1e-5
         a.info.update(charge=0, spin=1)
         check(a, cpu, metal)
+        for key in ("total_charge", "rounded_total_charge"):
+            assert abs(metal.evaluator.profile[key]) < 1e-5
         assert metal.evaluator.profile["submissions"] == 5
         a.info["external_field"] = [0, 0, 0.1]
         with pytest.raises(ValueError, match="external field"):

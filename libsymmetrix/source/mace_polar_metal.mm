@@ -481,7 +481,7 @@ struct Engine final:PolarMetal {
         });
         return v;
     }
-    void charges(T h1,T h2,double charge,double spin) {
+    T charges(T h1,T h2,double charge,double spin) {
         auto& m=model;
         double pref=m.field_constant/m.volume;
         T source=linear(h1,m.sources[0]);
@@ -522,6 +522,7 @@ struct Engine final:PolarMetal {
         stress(factors[2],factors[2],1,pref);
         ctx.kernel("polar_energy",size_t(N)*32,P{N,C},{&h1->value,parameter(m.readout_0),&local_energy->value,
             &electron->value,&rho->value,&psi->value,&energy,&h1->grad,&local_energy->grad,&electron->grad,&q->grad});
+        return rho;
     }
     void reciprocal(std::span<const double> pos,std::span<const double> cell) {
         auto& m=model;
@@ -627,12 +628,23 @@ struct Engine final:PolarMetal {
             ctx.begin();
             for(auto* b:{&graph.force,&position_force,&virial}) ctx.zero(*b);
             auto [h1,h2]=local();
-            charges(h1,h2,charge,spin);
+            T rho=charges(h1,h2,charge,spin);
             for(auto it=reverse.rbegin();it!=reverse.rend();++it) (*it)();
             ctx.finish("polar_gpu_s");
             ++profile["calls"];
             ++profile[use_fft ? "fft_calls" : "direct_calls"];
-            for(int i=0;i<N;++i) energies[i]=model.atomic_energies[types[i]]+energy.data()[i];
+            // Read the monopoles produced by spin_sum, not the requested charge.
+            // Fields use compensated values, while energy and adjoints use rounded values.
+            const auto* density=rho->compensated.data<Split>();
+            const float* rounded=rho->value.data();
+            double total=0.,rounded_total=0.;
+            for(int i=0;i<N;++i) {
+                energies[i]=model.atomic_energies[types[i]]+energy.data()[i];
+                total+=double(density[4*i][0])+density[4*i][1];
+                rounded_total+=rounded[4*i];
+            }
+            profile["total_charge"]=total;
+            profile["rounded_total_charge"]=rounded_total;
             std::copy_n(graph.force.data(),xyz.size(),edge_force);
             std::copy_n(position_force.data(),3LL*N,pos_force);
             std::fill_n(W,6,0.);

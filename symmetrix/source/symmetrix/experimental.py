@@ -47,7 +47,13 @@ class MACEFoundation(BaseCalculator):
 
 
 class NequIPFoundation(BaseCalculator):
-    """NequIP v3 inference on CPU, CUDA or Apple Metal (float32)."""
+    """NequIP v3 inference on CPU, CUDA or Apple Metal (float32).
+
+    Set SYMMETRIX_NEQUIP_PRECISE=1 before construction to reduce rounding
+    error in FP32 site energies. Forward neighbour and dense sums use FP64
+    accumulators on CPU and compensated FP32 sums on Metal. This can reduce
+    throughput. CPU FP64, CUDA and the reverse kernels are unchanged.
+    """
     implemented_properties = ["energy", "free_energy", "energies", "forces", "stress"]
 
     def __init__(self, model_file, device="cuda", dtype="float64", skin=1.0):

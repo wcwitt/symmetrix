@@ -6,6 +6,17 @@ namespace {
 using namespace symmetrix_metal;
 using Model=NequIPFoundation<float>;
 constexpr const char* nequip_source=R"metal(
+#ifdef TP_COMPENSATED
+struct Dense {uint n,k,xo,yo,add;};
+kernel void compensated_dense(constant Dense& p, device const float* x, device const float* w,
+                              device float* y, uint id [[thread_position_in_grid]]) {
+    uint row=id/p.n,col=id%p.n;
+    float sum=0.f,correction=0.f;
+    for(uint q=0;q<p.k;q++)
+        tp_add(sum,correction,x[p.xo+row*p.k+q]*w[q*p.n+col]);
+    y[p.yo+id]=(p.add ? y[p.yo+id] : 0.f)+sum;
+}
+#endif
 struct Gate { int n,scalars,width,l,channels,gate,ao,ho,reverse; float scale; };
 kernel void activate(constant Gate& p,device const float* a,device float* h,device float* da,
                      uint id [[thread_position_in_grid]]) {
@@ -62,6 +73,7 @@ struct Layer {
 };
 struct Engine final:NequIPMetal {
     Context ctx;
+    const bool precise;
     Graph graph;
     std::vector<Layer> layers;
     Buffer h,phi,da,dh,dx,energy,readout,scales,zbl,r;
@@ -72,7 +84,7 @@ struct Engine final:NequIPMetal {
         for(int j=0;j<cols;++j) for(int i=0;i<rows;++i)
             out[i*cols+j]=w.w[(j/16*rows+i)*16+j%16];
     }
-    Engine(Model& m,Stats& stats):ctx(stats),layers(m.num_layers) {
+    Engine(Model& m,Stats& stats):ctx(stats),precise(m.precise),layers(m.num_layers) {
         TensorShaders shaders;
         stats["layers"]=m.num_layers;
         stats["l_max"]=m.l_max;
@@ -101,7 +113,7 @@ struct Engine final:NequIPMetal {
             tp.pack(ctx,m.num_lm);
             // The first layer has no input features and uses the constant-input path.
             if(t) {
-                tp.specialize(shaders,true);
+                tp.specialize(shaders,true,precise);
                 stats["forward_groups"]+=tp.forward.size();
             }
             float* radial=ctx.alloc(tp.radial,a.R.size());
@@ -121,7 +133,18 @@ struct Engine final:NequIPMetal {
         }
         stats["forward_pipelines"]=std::count_if(shaders.names.begin(),shaders.names.end(),
             [](const auto& entry){return entry.second.starts_with("forward_");});
-        ctx.compile(std::string(tensor_source)+nequip_source+shaders.code);
+        std::string options=precise ? "#define TP_COMPENSATED\n" : "";
+        ctx.compile(options+tensor_source+nequip_source+shaders.code);
+    }
+    // Keep MPS for reverse products and for all products in the default path.
+    void forward(int m,int n,int k,const Buffer& x,size_t xo,const Buffer& w,
+                 const Buffer& y,size_t yo,bool add=false) {
+        if(!precise) return ctx.gemm(m,n,k,x,xo,w,y,yo,false,add);
+        if(!m || !n || !k) return;
+        if(xo+size_t(m)*k>UINT32_MAX || yo+size_t(m)*n>UINT32_MAX || size_t(k)*n>UINT32_MAX)
+            fail("NequIP compensated matrix exceeds Metal index range");
+        struct Dense {unsigned n,k,xo,yo,add;} p{unsigned(n),unsigned(k),unsigned(xo),unsigned(yo),unsigned(add)};
+        ctx.kernel("compensated_dense",size_t(m)*n,p,{&x,&w,&y});
     }
     void prepare(Model& m) {
         const size_t n=m.N;
@@ -177,7 +200,8 @@ struct Engine final:NequIPMetal {
         auto& a=m.layers[t]; auto& l=layers[t];
         for(int d=0;d<=m.l_max;++d) if(int k=a.H_mul[d]) {
             size_t o=m.N*a.H_offset[d];
-            ctx.gemm(m.N*(2*d+1),k,k,adj?dx:h,o,l.up[d],adj?dh:l.x,o,adj,adj);
+            if(adj) ctx.gemm(m.N*(2*d+1),k,k,dx,o,l.up[d],dh,o,true,true);
+            else forward(m.N*(2*d+1),k,k,h,o,l.up[d],l.x,o);
         }
     }
     void project(Model& m,int t,bool adj) {
@@ -187,12 +211,12 @@ struct Engine final:NequIPMetal {
             int w=a.Phi_mul[d],rows=2*d+1;
             size_t x=m.N*a.Phi_offset[d],y=m.N*a.A_offset[d];
             if(adj) ctx.gemm(m.N*rows,w,k,da,y,l.projection[d],phi,x,true);
-            else ctx.gemm(m.N*rows,k,w,phi,x,l.projection[d],l.a,y);
+            else forward(m.N*rows,k,w,phi,x,l.projection[d],l.a,y);
             if(!l.skip[d].empty()) for(auto [b,e,s]:m.segments) {
                 int v=a.H_mul[d];
                 size_t z=m.N*a.H_offset[d]+size_t(b)*rows*v, o=y+size_t(b)*rows*k;
                 if(adj) ctx.gemm((e-b)*rows,v,k,da,o,l.skip[d][s],dh,z,true);
-                else ctx.gemm((e-b)*rows,k,v,h,z,l.skip[d][s],l.a,o,false,true);
+                else forward((e-b)*rows,k,v,h,z,l.skip[d][s],l.a,o,true);
             }
         }
     }
