@@ -115,6 +115,9 @@ class MACEPolar(BaseCalculator):
     for eligible dense layers, taking precedence over tiling for those layers.
     SYMMETRIX_METAL_POLAR_GROUPED=1 generates specialized kernels for the
     second-layer forward tensor product using the model's angular couplings.
+    SYMMETRIX_METAL_POLAR_MEMORY selects "stream" (default, bounded angular
+    scratch and shared tensor storage) or "classic" (full reference tape).
+    Intermediate modes "compact", "pool", "live" and "prune" are for profiling.
     SYMMETRIX_METAL_POLAR_SKIN sets the neighbor skin in angstroms. A positive
     value reuses a padded list until the cell or atom count changes or an
     atom moves half the skin. Zero (default) rebuilds the list on every call.

@@ -16,7 +16,7 @@ kernel void dense(constant P& p,device float* x,device const float* w,device con
     for(int q=0;q<p.j;++q) v+=y[node*p.l+p.o+q]*w[k*p.j+q];
     x[node*p.k+p.m+k]+=v;
 }
-kernel void activation(constant P& p,device const float* x,device float* y,
+kernel void activation(constant P& p,device const float* x,
                        device float* dx,device const float* dy,uint id [[thread_position_in_grid]]) {
     uint i=id/p.c,k=id%p.c,a=i*p.i+p.k+k,b=i*p.j+p.l+k;
     float z=x[a],s=sigmoid(z);
@@ -47,7 +47,7 @@ kernel void polar_basis_force(constant P& p,device const int4* edge,device const
     if(!lane) force[e]=packed_float3(float3(force[e])+d);
 }
 kernel void density(constant P& p,device const int* start,device const int4* edge,
-    device const float4* geom,device const float4* rho,device const float* x,device float* y,
+    device const float4* geom,device const float4* rho,device const float* x,
     device float* dx,device const float* dy,device packed_float3* force,uint id [[thread_position_in_grid]]) {
     uint i=id/32,lane=id%32;
     float scale=0,ds=0;
@@ -85,7 +85,7 @@ kernel void polynomial(constant P& p,device const float* x,device float* y,devic
 }
 
 // Layer normalization with learned affine scale, followed by SiLU.
-kernel void normalize_hidden(constant P& p,device const float* x,device float* y,
+kernel void normalize_hidden(constant P& p,device const float* x,
     device float* dx,device const float* dy,device const float* w,device const float* b,
     uint id [[thread_position_in_grid]]) {
     uint row=(id/32)*p.c,lane=id%32;
@@ -108,7 +108,7 @@ kernel void normalize_hidden(constant P& p,device const float* x,device float* y
 // The contraction produces a scalar per channel. Modulation uses a scalar
 // per degree, shared by the magnetic components of that degree.
 kernel void channel_product(constant P& p, device const float* x,device const float* z,
-    device float* y,device float* dx,device float* dz,device const float* dy,
+    device float* dx,device float* dz,device const float* dy,
     uint id [[thread_position_in_grid]]) {
     uint i=id/p.c,k=id%p.c,o=i*2*p.c+p.i+k;
     for(int lm=0;lm<4;++lm) {

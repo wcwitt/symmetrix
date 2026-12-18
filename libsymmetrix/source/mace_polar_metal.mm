@@ -22,6 +22,7 @@ struct P {
 static_assert(sizeof(P)==40);
 struct Tensor {
     int width;
+    int slot=-1;
     Buffer value,grad,compensated;
 };
 using T=Tensor*;
@@ -237,13 +238,22 @@ struct Engine final:PolarMetal {
     bool use_fft=false;
     bool tiled=false;
     bool split_dense=false;
-    Buffer x_low,y_low;
+    Buffer x_low,y_low,x_high,y_high;
     std::map<const void*,std::array<Buffer,2>> parts;
     Vector packed_cell;
     MACEPolar model;
     Context ctx;
     Graph graph;
     TensorProduct tp;
+    enum class Memory { Classic, Compact, Pool, Live, Prune, Stream };
+    Memory memory=Memory::Stream;
+    PolarPolynomial polynomials[2];
+    struct Slot {
+        Buffer storage;
+        size_t width;
+        bool busy;
+    };
+    std::vector<Slot> workspace;
     int N=0,C,EC,B,S,K,knots;
     double step;
     Buffer radial,density[2],field_constants,positions,kv,pos_residual,k_residual,basis[2],factors[3],dual[2];
@@ -263,6 +273,9 @@ struct Engine final:PolarMetal {
         C=m.num_channels; EC=m.num_edge_channels; B=m.num_basis_0; S=int(m.feature_sigmas.size());
         if(C<1 || EC<1 || B<1 || !S || m.num_elements<1 || m.A0_splines.empty())
             fail("invalid PolarMACE dimensions");
+        if(m.B0_coefficients.size()!=m.B0_spec.size() || m.B1_coefficients.size()!=m.B1_spec.size() ||
+           m.M0_weights.size()!=m.M0_spec.size()*C || m.M1_weights.size()!=m.M1_spec.size()*C)
+            fail("inconsistent PolarMACE polynomial weights");
         knots=int(m.A0_splines[0].coefficients().size()/4);
         step=(r_cut-m.radial_spline_r_min)/knots;
         profile["channels"]=C;
@@ -321,6 +334,20 @@ struct Engine final:PolarMetal {
         tp.pack(ctx,16);
         TensorShaders shaders;
         tp.specialize(shaders);
+        if(const char* x=std::getenv("SYMMETRIX_METAL_POLAR_MEMORY")) {
+            std::string mode=x;
+            if(mode=="classic") memory=Memory::Classic;
+            else if(mode=="compact") memory=Memory::Compact;
+            else if(mode=="pool") memory=Memory::Pool;
+            else if(mode=="live") memory=Memory::Live;
+            else if(mode=="prune") memory=Memory::Prune;
+            else if(mode!="stream") fail("SYMMETRIX_METAL_POLAR_MEMORY must be classic, compact, pool, live, prune or stream");
+        }
+        profile["memory_level"]=int(memory);
+        if(memory>=Memory::Compact) {
+            polynomials[0].specialize(shaders,m.num_B0,m.B0_spec,m.M0_spec);
+            polynomials[1].specialize(shaders,m.num_B1,m.B1_spec,m.M1_spec);
+        }
         if(const char* x=std::getenv("SYMMETRIX_METAL_POLAR_GROUPED"); x && std::string(x)=="1")
             tp.forward=polar_forward(tp,shaders);
         profile["forward_groups"]=tp.forward.size();
@@ -346,17 +373,72 @@ struct Engine final:PolarMetal {
         if(!b.object) std::transform(v.begin(),v.end(),ctx.alloc<Split>(b,v.size()),split);
         return &b;
     }
-    T tensor(int width) {
+    // Reuse only after the final encoder reading a buffer. Metal tracks
+    // hazards across encoders on this queue, including the MPS operations.
+    // Use per-atom widths for a stable assignment as the atom count changes.
+    void acquire(T t,bool grad) {
+        size_t width=size_t(t->width)*(grad?1:2);
+        int slot=-1;
+        for(int i=0;i<int(workspace.size());++i) {
+            const auto& s=workspace[i];
+            if(!s.busy && s.width>=width && (slot<0 || s.width<workspace[slot].width)) slot=i;
+        }
+        if(slot<0) {
+            slot=int(workspace.size());
+            workspace.push_back({{},width,false});
+        }
+        auto& s=workspace[slot];
+        // One extra row lets strided MPS views begin inside the first row.
+        ctx.alloc(s.storage,size_t(N+1)*s.width);
+        s.busy=true;
+        t->slot=slot;
+        Buffer& b=grad?t->grad:t->compensated;
+        b=s.storage;
+        ctx.zero(b,size_t(N)*width*sizeof(float));
+    }
+    void release(T t,Buffer& b) {
+        workspace.at(t->slot).busy=false;
+        t->slot=-1;
+        b.object=nil;
+    }
+    // Reserve FP32 values only for activations actually read by the reverse
+    // pass. The final compensated result is rounded at its last forward use.
+    const Buffer* saved(T t) {
+        ctx.alloc(t->value,size_t(N)*t->width);
+        return &t->value;
+    }
+    // Last forward use coincides with the first reverse use. Bookend each
+    // temporary gradient on the tape instead of keeping all gradients live.
+    void retire(T t,bool immediate=false) {
+        if(t->slot<0) return;
+        if(t->value.object) ctx.kernel("round2",size_t(N)*t->width,P{N},{&t->compensated,&t->value});
+        release(t,t->compensated);
+        if(memory>=Memory::Live) {
+            if(immediate) acquire(t,true);
+            else reverse.emplace_back([this,t]{acquire(t,true);});
+        }
+    }
+    T tensor(int width,bool pinned=false) {
         if(width<=0 || size_t(N+1)*width>INT_MAX) fail("invalid PolarMACE workspace size");
         if(cursor==tensors.size()) tensors.emplace_back();
         T t=&tensors[cursor++];
         t->width=width;
-        // One extra row lets strided MPS views begin inside the first row.
-        ctx.alloc(t->value,size_t(N)*width);
-        ctx.alloc(t->grad,size_t(N+1)*width);
-        ctx.zero(t->grad);
-        ctx.alloc<Split>(t->compensated,size_t(N)*width);
-        ctx.zero(t->compensated);
+        t->slot=-1;
+        // Fields are also bound during the mesh adjoint. Small scalar and
+        // charge tensors retain their own storage throughout the evaluation.
+        bool pool=memory>=Memory::Pool && !pinned && width>32;
+        if(!pool || memory<Memory::Prune) saved(t);
+        if(pool && memory>=Memory::Live) {
+            reverse.emplace_back([this,t]{release(t,t->grad);});
+        } else {
+            ctx.alloc(t->grad,size_t(N+1)*width);
+            ctx.zero(t->grad);
+        }
+        if(pool) acquire(t,false);
+        else {
+            ctx.alloc<Split>(t->compensated,size_t(N)*width);
+            ctx.zero(t->compensated);
+        }
         return t;
     }
     void adjoint(const char* name,size_t count,P p,std::initializer_list<const Buffer*> buffers) {
@@ -396,14 +478,18 @@ struct Engine final:PolarMetal {
                 }
             }
         }
-        // The rounded values are unused until round2 at the end of forward.
+        // Scratch must be independent of saved activations in the pruned tape.
+        auto& xh=memory>=Memory::Prune?x_high:x->value;
+        auto& yh=memory>=Memory::Prune?y_high:y->value;
+        ctx.alloc(xh,size_t(N)*p.i);
+        ctx.alloc(yh,size_t(N)*p.j);
         ctx.alloc(x_low,size_t(N)*p.i);
         ctx.alloc(y_low,size_t(N)*p.j);
-        ctx.kernel("split_rows",size_t(N)*32,p,{&x->compensated,&x->value,&x_low});
-        ctx.gemm(N,p.j,p.i,x->value,0,hi,y->value,0);
-        ctx.gemm(N,p.j,p.i,x->value,0,lo,y_low,0);
+        ctx.kernel("split_rows",size_t(N)*32,p,{&x->compensated,&xh,&x_low});
+        ctx.gemm(N,p.j,p.i,xh,0,hi,yh,0);
+        ctx.gemm(N,p.j,p.i,xh,0,lo,y_low,0);
         ctx.gemm(N,p.j,p.i,x_low,0,matrix,y_low,0,false,true);
-        ctx.kernel("merge_rows",size_t(N)*p.j,p,{&y->value,&y_low,&y->compensated});
+        ctx.kernel("merge_rows",size_t(N)*p.j,p,{&yh,&y_low,&y->compensated});
         ++profile["split_products"];
     }
     void product(T x,T y,const Vector& w,int a,int b,int xo=0,int yo=0) {
@@ -436,6 +522,11 @@ struct Engine final:PolarMetal {
         bias(y,l.bias,int(l.bias.size()));
         return y;
     }
+    T project_once(T x,const Linear& l) {
+        T y=linear(x,l);
+        retire(x);
+        return y;
+    }
     T activate(T x,double scale,const MACEPolar::Gate* g=nullptr) {
         int s=g?g->scalars:x->width;
         T y=tensor(g?g->dim_out:s);
@@ -443,7 +534,7 @@ struct Engine final:PolarMetal {
             P p{N,count,x->width,y->width,gate,out,rows,start};
             p.a=float(factor); p.b=float(factor-p.a);
             ctx.kernel("activation2",size_t(N)*count,p,{&x->compensated,&y->compensated});
-            adjoint("activation",size_t(N)*count,p,{&x->value,&y->value,&x->grad,&y->grad});
+            adjoint("activation",size_t(N)*count,p,{saved(x),&x->grad,&y->grad});
         };
         apply(s,0,0,0,0,scale);
         if(g) {
@@ -455,21 +546,23 @@ struct Engine final:PolarMetal {
                 i+=count; a+=rows*count; b+=rows*count;
             }
         }
+        retire(x);
         return y;
     }
     T gate(T x,const MACEPolar::Gate& g) {return activate(x,g.scalar_constant,&g);}
     T readout(T x,const MACEPolar::BiasReadout& r) {
         auto a=activate(linear(x,r.linear_1),r.act);
-        return linear(activate(linear(a,r.linear_mid),r.act),r.linear_2);
+        return project_once(activate(project_once(a,r.linear_mid),r.act),r.linear_2);
     }
     T readout(T x,const MACEPolar::GatedReadout& r) {
         auto a=gate(linear(x,r.linear_1),r.gate_1);
-        return linear(gate(linear(a,r.linear_mid),r.gate_2),r.linear_2);
+        return project_once(gate(project_once(a,r.linear_mid),r.gate_2),r.linear_2);
     }
     T mlp(T x,const MACEPolar::MLP& network) {
         for(auto& l:network.layers) {
             T z=tensor(l.out);
             product(x,z,l.weights,l.in,l.out);
+            retire(x);
             bias(z,l.bias,l.out);
             if(l.ln_weights.empty()) x=z;
             else {
@@ -477,8 +570,9 @@ struct Engine final:PolarMetal {
                 P p{N,l.out}; p.a=float(l.ln_eps);
                 ctx.kernel("norm2",size_t(N)*32,p,{&z->compensated,&x->compensated,
                     compensated(l.ln_weights),compensated(l.ln_bias)});
-                adjoint("normalize_hidden",size_t(N)*32,p,{&z->value,&x->value,&z->grad,&x->grad,
+                adjoint("normalize_hidden",size_t(N)*32,p,{saved(z),&z->grad,&x->grad,
                     parameter(l.ln_weights),parameter(l.ln_bias)});
+                retire(z);
             }
         }
         return x;
@@ -488,14 +582,18 @@ struct Engine final:PolarMetal {
         for(int m=0;m<4;++m) product(y,z,w.weights[m>0],C,C,m*C,m*C);
         ctx.kernel("channel2",size_t(N)*C,P{N,C,off,0},{&x->compensated,&z->compensated,&out->compensated});
         adjoint("channel_product",size_t(N)*C,P{N,C,off,0},
-             {&x->value,&z->value,&out->value,&x->grad,&z->grad,&out->grad});
+             {saved(x),saved(z),&x->grad,&z->grad,&out->grad});
+        retire(z);
+        retire(y);
     }
     T modulate(T x,T y,const MACEPolar::Modulation& w) {
         T z=tensor(2*C),out=tensor(4*C);
         for(int d=0;d<2;++d) product(y,z,w.weights[d],C,C,0,d*C);
         ctx.kernel("channel2",size_t(N)*C,P{N,C,0,1},{&x->compensated,&z->compensated,&out->compensated});
         adjoint("channel_product",size_t(N)*C,P{N,C,0,1},
-             {&x->value,&z->value,&out->value,&x->grad,&z->grad,&out->grad});
+             {saved(x),saved(z),&x->grad,&z->grad,&out->grad});
+        retire(z);
+        retire(y);
         return out;
     }
     T normalize(T q,T f,double charge,double spin,bool update) {
@@ -512,10 +610,23 @@ struct Engine final:PolarMetal {
         const auto& tree=layer?m.B1_spec:m.B0_spec;
         const auto& spec=layer?m.M1_spec:m.M0_spec;
         int count=layer?m.num_B1:m.num_B0;
-        T b=tensor(count*C),out=tensor(4*C);
         if(a->width!=16*C) fail("unsupported PolarMACE contraction");
         using Triple=std::array<int,3>;
         P p{N,C,count,int(tree.size()),int(spec.size())};
+        if(memory>=Memory::Compact) {
+            auto& op=polynomials[layer];
+            T out=tensor(4*C);
+            size_t n=size_t(N)*C;
+            if(n*op.saved>INT_MAX) fail("PolarMACE polynomial too large");
+            ctx.alloc(op.values,n*op.saved);
+            ctx.kernel(op.forward.c_str(),n,p,{&a->compensated,&out->compensated,&op.values,
+                compensated(layer?m.B1_coefficients:m.B0_coefficients),compensated(layer?m.M1_weights:m.M0_weights)});
+            adjoint(op.reverse.c_str(),n,p,{&a->grad,&out->grad,&op.values,
+                parameter(layer?m.B1_coefficients:m.B0_coefficients),parameter(layer?m.M1_weights:m.M0_weights)});
+            retire(a);
+            return out;
+        }
+        T b=tensor(count*C),out=tensor(4*C);
         ctx.kernel("polynomial2",size_t(N)*C,p,{&a->compensated,&out->compensated,&b->compensated,
             parameter<Triple>(tree),compensated(layer?m.B1_coefficients:m.B0_coefficients),
             parameter<Triple>(spec),compensated(layer?m.M1_weights:m.M0_weights)});
@@ -530,7 +641,8 @@ struct Engine final:PolarMetal {
         ctx.kernel("density2",size_t(N)*32,P{N,x->width,knots},{&graph.start,&graph.edges,&locations,
             &rho2[layer],&x->compensated,&y->compensated});
         adjoint("density",size_t(N)*32,P{N,x->width,knots},{&graph.start,&graph.edges,&graph.geom,
-            &density[layer],&x->value,&y->value,&x->grad,&y->grad,&graph.force});
+            &density[layer],saved(x),&x->grad,&y->grad,&graph.force});
+        retire(x);
         return y;
     }
     std::pair<T,T> local() {
@@ -543,9 +655,9 @@ struct Engine final:PolarMetal {
             ctx.kernel("polar_basis_force",size_t(graph.e)*32,p,
                        {&graph.edges,&graph.geom,&graph.Y,&radial,&phi->grad,&graph.force});
         });
-        T x=scale(linear(phi,m.linear_0),0);
+        T x=scale(project_once(phi,m.linear_0),0);
         bias(x,m.residual_0,m.mul_X[0],0,true);
-        T h1=linear(contract(linear(gate(x,m.gate_0),m.linear_2_0),0),m.product_linear_0);
+        T h1=project_once(contract(project_once(gate(x,m.gate_0),m.linear_2_0),0),m.product_linear_0);
         bias(h1,m.skip_0,C,0,true);
         T edge=linear(h1,m.linear_up_1);
         T phi1=tensor(m.num_lme*EC);
@@ -560,10 +672,12 @@ struct Engine final:PolarMetal {
                      {&graph.start,&graph.edges,&locations,&angles,&splines[1],
                       &edge->compensated,&phi1->compensated,&couplings});
         }
+        saved(edge);
         reverse.emplace_back([=,this]{tp.dispatch(ctx,graph,edge->value,phi1->grad,&edge->grad);});
-        T y=scale(linear(phi1,m.linear_1_1),1);
+        T y=scale(project_once(phi1,m.linear_1_1),1);
         linear(edge,m.residual_1,y);
-        T h2=linear(contract(linear(gate(y,m.gate_1),m.linear_2_1),1),m.product_linear_1);
+        retire(edge);
+        T h2=project_once(contract(project_once(gate(y,m.gate_1),m.linear_2_1),1),m.product_linear_1);
         linear(h1,m.skip_1,h2);
         return {h1,h2};
     }
@@ -605,7 +719,7 @@ struct Engine final:PolarMetal {
         ctx.boundary("gpu_forward_projection_s");
     }
     T field(T q,int t,double coeff) {
-        T v=tensor(8*S);
+        T v=tensor(8*S,true);
         field_forward(q,t,v,coeff);
         reverse.emplace_back([=,this]{
             ctx.boundary("gpu_other_s");
@@ -656,7 +770,9 @@ struct Engine final:PolarMetal {
             bias(x,u.source,C,C,true);
             T z=modulate(mix,mlp(x,u.mlp),u.out);
             q=normalize(q,readout(z,u.readout),charge,spin,true);
+            retire(z);
         }
+        retire(mix);
         T sum=tensor(8);
         ctx.kernel("qsum2",size_t(N)*8,P{N},{&q->compensated,&q0->compensated,&sum->compensated});
         adjoint("qsum",size_t(N)*8,P{N},{&q->value,&q0->value,&sum->value,&q->grad,&q0->grad,&sum->grad});
@@ -664,14 +780,18 @@ struct Engine final:PolarMetal {
         T x=tensor(2*C);
         dot(h2,linear(sum,e.q),e.dot_q,x,0);
         dot(h2,linear(v,e.v),e.dot_v,x,C);
+        retire(h2);
         T electron=mlp(x,e.mlp);
         T rho=tensor(4),psi=tensor(4);
         ctx.kernel("spin_sum",size_t(N)*4,P{N},{&q->compensated,&rho->compensated});
         field_forward(rho,2,psi,pref);
+        saved(h1);
         // Adjoint kernels can now use ordinary floats and MPS projections.
         for(size_t i=0;i<cursor;++i) {
             auto& t=tensors[i];
-            ctx.kernel("round2",size_t(N)*t.width,P{N},{&t.compensated,&t.value});
+            if(t.slot>=0) retire(&t,true);
+            else if(t.compensated.object)
+                ctx.kernel("round2",size_t(N)*t.width,P{N},{&t.compensated,&t.value});
         }
         ctx.boundary("gpu_other_s");
         if(use_fft && projection.mesh())
@@ -778,12 +898,20 @@ struct Engine final:PolarMetal {
         if(start[N]!=graph.e) fail("inconsistent PolarMACE edge count");
         graph.invert();
         if(!graph.e) return;
-        m.Y.resize(16*r.size()); m.Y_grad.resize(48*r.size());
-        angular.compute_array_with_gradients(xyz.data(),xyz.size(),m.Y.data(),m.Y.size(),m.Y_grad.data(),m.Y_grad.size());
-        for(size_t e=0;e<r.size();++e) for(int j=0;j<16;++j) {
-            for(int d=0;d<3;++d) y[4*(16*e+j)+d]=float(m.Y_grad[(3*e+d)*16+j]);
-            h[16*e+j]=split(m.Y[16*e+j]);
-            y[4*(16*e+j)+3]=h[16*e+j][0];
+        // Pack each block before moving on. The 64 FP64 entries per edge
+        // are never used again once the two Metal layouts are populated.
+        size_t block=memory>=Memory::Stream?std::min<size_t>(32768,r.size()):r.size();
+        m.Y.resize(16*block); m.Y_grad.resize(48*block);
+        profile["angular_scratch_bytes"]=(m.Y.capacity()+m.Y_grad.capacity())*sizeof(double);
+        for(size_t first=0;first<r.size();first+=block) {
+            size_t n=std::min(block,r.size()-first);
+            angular.compute_array_with_gradients(xyz.data()+3*first,3*n,m.Y.data(),16*n,m.Y_grad.data(),48*n);
+            for(size_t e=0;e<n;++e) for(int j=0;j<16;++j) {
+                size_t k=16*(first+e)+j;
+                for(int d=0;d<3;++d) y[4*k+d]=float(m.Y_grad[(3*e+d)*16+j]);
+                h[k]=split(m.Y[16*e+j]);
+                y[4*k+3]=h[k][0];
+            }
         }
     }
     void compute(std::span<const int> types,std::span<const int> counts,std::span<const int> senders,
@@ -793,17 +921,25 @@ struct Engine final:PolarMetal {
         @autoreleasepool {
             auto start=Clock::now();
             N=int(types.size());
+            profile["edges"]=r.size();
             prepare(types,counts,senders,neighbors,xyz,r);
             reciprocal(pos,cell);
             profile["prepare_s"]+=std::chrono::duration<double>(Clock::now()-start).count();
             cursor=0;
             reverse.clear();
+            for(auto& s:workspace) s.busy=false;
             ctx.begin();
             for(auto* b:{&graph.force,&position_force,&virial}) ctx.zero(*b);
             auto [h1,h2]=local();
             ctx.boundary("gpu_local_forward_s");
             T rho=charges(h1,h2,charge,spin);
             for(auto it=reverse.rbegin();it!=reverse.rend();++it) (*it)();
+            size_t bytes=0;
+            for(const auto& s:workspace) {
+                if(s.busy) fail("unreleased PolarMACE workspace");
+                bytes+=s.storage.object.length;
+            }
+            profile["workspace_bytes"]=bytes;
             ctx.finish("polar_gpu_s");
             ++profile["calls"];
             ++profile[use_fft ? "fft_calls" : "direct_calls"];

@@ -213,6 +213,33 @@ leaving the model cutoff under strain can cause an energy jump even in the
 original FP64 implementation. Compare new exports with CPU FP64 and check
 energy drift for the intended system, timestep and projection mode.
 
+#### PolarMACE memory on Metal
+
+The default workspace keeps the compensated forward arithmetic and FP32
+gradients. It saves only the polynomial inputs needed by the product rule,
+shares buffers between non-overlapping operations and packs spherical
+harmonics in blocks of at most 32,768 edges. The ASE interface is unchanged.
+
+For cumulative ablations, set `SYMMETRIX_METAL_POLAR_MEMORY` before creating
+each calculator. Use a fresh process per measurement, since Metal allocations
+are device-wide within the process and each calculator retains its buffers.
+
+| Mode | Additional change |
+|---|---|
+| `classic` | Original full forward and gradient storage |
+| `compact` | Per-channel generated polynomial kernels and compact saved operands |
+| `pool` | Share compensated forward temporaries after their last read |
+| `live` | Allocate gradients only during their use on the reverse pass |
+| `prune` | Omit rounded values unused by adjoints and share MPS scratch |
+| `stream` (default) | Bound host memory for FP64 angular values and derivatives |
+
+Read `calc.evaluator.profile` after a calculation. `peak_metal_bytes` is the
+largest Metal allocation total observed at command-buffer completion.
+`workspace_bytes` covers just the shared tensor pool. `angular_scratch_bytes`
+is the retained host storage for spherical harmonics and their derivatives.
+Check process memory and system swap separately on unified memory. Avoid
+running `classic` at large sizes without estimating how much memory it needs.
+
 ### Profiling the Metal reverse pass
 
 All three calculators use sender-ordered kernels to accumulate the feature

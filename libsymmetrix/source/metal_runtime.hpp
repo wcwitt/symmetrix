@@ -107,9 +107,10 @@ public:
         profiled_seconds+=seconds;
         begin();
     }
-    void zero(Buffer& b) {
+    void zero(Buffer& b,size_t bytes=0) {
+        if(bytes>b.object.length) fail("clear exceeds buffer length");
         auto enc=[commands blitCommandEncoder];
-        [enc fillBuffer:b.object range:NSMakeRange(0,b.object.length) value:0];
+        [enc fillBuffer:b.object range:NSMakeRange(0,bytes?bytes:b.object.length) value:0];
         [enc endEncoding];
     }
     template<class P,class Buffers=std::initializer_list<const Buffer*>>

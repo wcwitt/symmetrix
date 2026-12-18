@@ -150,6 +150,41 @@ def test_polar_mesh_and_split(inputs, monkeypatch, projection, split):
     check(a, cpu, metal)
 
 
+def test_polar_memory_modes(inputs, monkeypatch):
+    a = water(inputs, "polar-wide")
+    path = inputs / "polar-wide.json"
+    key = "SYMMETRIX_METAL_POLAR_MEMORY"
+    monkeypatch.setenv(key, "unknown")
+    with pytest.raises(RuntimeError, match=key):
+        MACEPolar(path, device="metal")
+    monkeypatch.setenv("SYMMETRIX_METAL_POLAR_MPS", "1")
+    monkeypatch.setenv("SYMMETRIX_METAL_POLAR_PROJECTION", "auto")
+    monkeypatch.setenv(key, "classic")
+    original = MACEPolar(path, device="metal")
+    for level, mode in enumerate(("compact", "pool", "live", "prune", "stream"), 1):
+        monkeypatch.setenv(key, mode)
+        metal = MACEPolar(path, device="metal")
+        for frame in (a, a.repeat((2, 1, 1)), a[::-1]):
+            check(frame, original, metal)
+        stats = metal.evaluator.profile
+        assert stats["memory_level"] == level
+        assert (stats["workspace_bytes"] > 0) == (level >= 2)
+
+    # More than one angular block, with a nonempty final partial block.
+    monkeypatch.delenv(key)
+    default = MACEPolar(path, device="metal")
+    large = a.repeat(4)
+    check(large, original, default)
+    stats = default.evaluator.profile
+    assert stats["memory_level"] == 5
+    assert stats["edges"] > 32768 and stats["edges"] % 32768 != 0
+    assert stats["angular_scratch_bytes"] < original.evaluator.profile["angular_scratch_bytes"]
+    check(a, original, default)
+    large.positions[0, 0] += .003
+    check(large, original, default)
+    assert default.evaluator.profile["workspace_bytes"] == stats["workspace_bytes"]
+
+
 @pytest.mark.parametrize("projection,small_grid", [("fft", 64), ("mesh", 32)])
 def test_polar_fft_resolution(inputs, monkeypatch, projection, small_grid):
     a = water(inputs, "polar")
