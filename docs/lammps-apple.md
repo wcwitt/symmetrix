@@ -113,7 +113,9 @@ SYMMETRIX_METAL_POLAR_PROJECTION=direct "$LMP" -log none -in "$examples/in.water
 
 ## Settings for production inputs
 
-- Use `units metal` for eV, Å and ps. Choose the Apple GPU with the
+- Use `units metal` for eV, Å and ps. The GPU and CPU PolarMACE direct
+  styles reject other units. The pre-existing CPU styles assume the
+  supplied model already uses the selected units. Choose the Apple GPU with the
   explicit `/metal` pair style. Set `atom_modify map yes` before creating
   the box and use `newton on`. Run the GPU styles on a single MPI rank.
 - Set the skin with `neighbor` in LAMMPS. Start with

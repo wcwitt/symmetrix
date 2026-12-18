@@ -25,6 +25,7 @@
 #include "neigh_list.h"
 #include "neigh_request.h"
 #include "neighbor.h"
+#include "update.h"
 
 #include <algorithm>
 #include <array>
@@ -97,7 +98,12 @@ try {
     nall = atom->nlocal + atom->nghost;
     if (inum != nlocal) error->one(FLERR, "{} needs every local atom in the neighbor list", force->pair_style);
     nequip->elem_all.resize(nall);
-    for (int i = 0; i < nall; ++i) nequip->elem_all[i] = nequip_types[atom->type[i] - 1];
+    for (int i = 0; i < nall; ++i) {
+      const auto *x = atom->x[i];
+      if (!std::isfinite(x[0]) || !std::isfinite(x[1]) || !std::isfinite(x[2]))
+        error->one(FLERR, "{} found non-finite atom coordinates", force->pair_style);
+      nequip->elem_all[i] = nequip_types[atom->type[i] - 1];
+    }
     nequip->atom_of_node.clear();
     nequip->segments.clear();
     for (int t = 0; t < T; ++t) {
@@ -163,7 +169,7 @@ try {
         const double dy = pos[j][1] - pos[i][1];
         const double dz = pos[j][2] - pos[i][2];
         const double r2 = dx*dx + dy*dy + dz*dz;
-        if (r2 >= r_cut2) continue;
+        if (!(r2 < r_cut2)) continue;
         nequip->neigh_indices[e] = j;
         nequip->neigh_rows[e] = nequip->row_of_atom[j];
         nequip->neigh_elem[e] = nequip->elem_all[j];
@@ -300,6 +306,8 @@ void PairSymmetrixNequIPFoundation<Precision>::settings(int narg, char **arg)
   if (use_metal && (comm->nprocs != 1 || mode == "mpi_message_passing"))
     error->all(FLERR, "{} requires one MPI process and no_domain_decomposition", force->pair_style);
   exchange = (mode == "mpi_message_passing");
+  if (use_metal && std::string(update->unit_style) != "metal")
+    error->all(FLERR, "{} requires units metal", force->pair_style);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -333,7 +341,7 @@ void PairSymmetrixNequIPFoundation<Precision>::coeff(int narg, char **arg)
     }
 #endif
   } catch (const std::exception &e) {
-    error->all(FLERR, "{}: {}", force->pair_style, e.what());
+    error->one(FLERR, "{}: {}", force->pair_style, e.what());
   }
   utils::logmesg(lmp, "success\n");
 

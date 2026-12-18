@@ -147,6 +147,10 @@ def test_native(native, base, bits, monkeypatch):
     native.command("run 0")
     compare(native, atoms[1:], calculators, first_id=2)
     assert native.extract_pair("symmetrix_calls") == 1
+    # A reused list can still contain neighbours whose positions are now invalid.
+    native.numpy.extract_atom("x")[0, 0] = np.nan
+    with pytest.raises(Exception, match="non-finite atom coordinates"):
+        native.command("run 1 pre no")
 
 
 def test_cutoff_and_rebuild(native):
@@ -186,3 +190,13 @@ def test_bad_options(native, base):
                 if base == POLAR
                 else f"pair_style {style} unsupported"
             )
+
+
+@pytest.mark.parametrize(
+    "style", [MACE, NEQUIP, POLAR] if DEVICE == "metal" else [POLAR]
+)
+def test_units(native, style):
+    native.command("units real")
+    suffix = "/metal" if DEVICE == "metal" else " direct"
+    with pytest.raises(Exception, match="requires units metal"):
+        native.command(f"pair_style {style}{suffix}")

@@ -25,6 +25,7 @@
 #include "memory.h"
 #include "neigh_list.h"
 #include "neighbor.h"
+#include "update.h"
 
 #include <algorithm>
 #include <chrono>
@@ -152,6 +153,8 @@ void PairSymmetrixMACEPolar::settings(int narg, char **arg)
     error->all(FLERR, "pair_style symmetrix/mace/polar order must be between 4 and {}", MAXORDER);
   if (not (mesh > 0.0))
     error->all(FLERR, "pair_style symmetrix/mace/polar mesh must be positive");
+  if ((on_metal || direct) && strcmp(update->unit_style, "metal") != 0)
+    error->all(FLERR, "{} requires units metal", force->pair_style);
 }
 
 /* ----------------------------------------------------------------------
@@ -353,12 +356,17 @@ void PairSymmetrixMACEPolar::compute(int eflag, int vflag)
   positions.resize(3L*num_nodes);
   if (local) owner.resize(num_nodes + atom->nghost);
   for (int ii=0; ii<num_nodes; ++ii) {
-    const int i = list->ilist[ii];
+    // The distributed residual and its adjoint use local atom indices
+    // for rows alongside the communicated ghost features.
+    const int i = local ? list->ilist[ii] : ii;
     node_i[ii] = i;
     if (local) owner[i] = ii;
     node_types[ii] = mace_types[atom->type[i]-1];
-    for (int a=0; a<3; ++a)
+    for (int a=0; a<3; ++a) {
+      if (!std::isfinite(atom->x[i][a]))
+        error->one(FLERR, "{} found non-finite atom coordinates", force->pair_style);
       positions[3*ii+a] = atom->x[i][a];
+    }
   }
   if (local) {
     for (int g=num_nodes; g<num_nodes+atom->nghost; ++g) {

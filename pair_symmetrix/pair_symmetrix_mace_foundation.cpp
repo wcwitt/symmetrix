@@ -25,6 +25,7 @@
 #include "neigh_list.h"
 #include "neigh_request.h"
 #include "neighbor.h"
+#include "update.h"
 
 #include <algorithm>
 #include <array>
@@ -101,7 +102,12 @@ try {
     nall = atom->nlocal + atom->nghost;
     if (inum != nlocal) error->one(FLERR, "{} needs every local atom in the neighbor list", force->pair_style);
     mace->elem_all.resize(nall);
-    for (int i = 0; i < nall; ++i) mace->elem_all[i] = mace_types[atom->type[i] - 1];
+    for (int i = 0; i < nall; ++i) {
+      const auto *x = atom->x[i];
+      if (!std::isfinite(x[0]) || !std::isfinite(x[1]) || !std::isfinite(x[2]))
+        error->one(FLERR, "{} found non-finite atom coordinates", force->pair_style);
+      mace->elem_all[i] = mace_types[atom->type[i] - 1];
+    }
     mace->atom_of_node.clear();
     mace->segments.clear();
     for (int t = 0; t < T; ++t) {
@@ -188,7 +194,7 @@ try {
             double dz;
             const int j = candidate(i, c, dx, dy, dz);
             const double r2 = dx*dx + dy*dy + dz*dz;
-            if (r2 >= r_cut2) continue;
+            if (!(r2 < r_cut2)) continue;
             const int b = mace->elem_all[j];
             const int e = off[b]++;
             const double r = std::sqrt(r2);
@@ -361,6 +367,8 @@ void PairSymmetrixMACEFoundation<Precision>::settings(int narg, char **arg)
   if (use_metal && (comm->nprocs != 1 || mode == "mpi_message_passing"))
     error->all(FLERR, "{} requires one MPI process and no_domain_decomposition", force->pair_style);
   exchange = (mode == "mpi_message_passing");
+  if (use_metal && std::string(update->unit_style) != "metal")
+    error->all(FLERR, "{} requires units metal", force->pair_style);
 }
 
 /* ----------------------------------------------------------------------
@@ -398,7 +406,7 @@ void PairSymmetrixMACEFoundation<Precision>::coeff(int narg, char **arg)
     }
 #endif
   } catch (const std::exception &e) {
-    error->all(FLERR, "{}: {}", force->pair_style, e.what());
+    error->one(FLERR, "{}: {}", force->pair_style, e.what());
   }
   utils::logmesg(lmp, "success\n");
 
