@@ -11,6 +11,21 @@ from symmetrix import _mace_foundation
 from symmetrix.experimental import MACEFoundation
 
 
+def _unit_cell():
+    return Atoms(
+        "SrTiO3",
+        cell=[3.905] * 3,
+        pbc=True,
+        scaled_positions=[
+            (0, 0, 0),
+            (0.5, 0.5, 0.5),
+            (0.5, 0.5, 0),
+            (0, 0.5, 0.5),
+            (0.5, 0, 0.5),
+        ],
+    )
+
+
 @pytest.mark.parametrize("dtype", ["float64", "float32-mixed"])
 def test_metal_precision(dtype):
     with pytest.raises(ValueError, match="float32"):
@@ -32,12 +47,11 @@ def test_metal_rebuilds(calculators):
     cpu, metal = calculators
     assert metal.evaluator.build_info["device"] == "metal"
     initial = metal.evaluator.profile.get("rebuilds", 0)
-    unit = Atoms("SrTiO3", cell=[3.905] * 3, pbc=True,
-                 scaled_positions=[(0, 0, 0), (.5, .5, .5), (.5, .5, 0), (0, .5, .5), (.5, 0, .5)])
+    unit = _unit_cell()
     # Grow, then shrink the buffers, including previously absent species and empty edge lists.
     isolated = Atoms("O", positions=[[0, 0, 0]])
     for a in (unit, unit.repeat((2, 2, 2)), isolated, unit.copy()):
-        for d in (0., .01, .26):
+        for d in (0.0, 0.01, 0.26):
             a.positions[0, 0] += d
             a.calc = cpu
             e = a.get_potential_energies()
@@ -56,7 +70,7 @@ def test_metal_cutoff_crossing(calculators):
     cpu, metal = calculators
     pair = Atoms("TiO", positions=[[0, 0, 0], [6.08, 0, 0]])
     initial = metal.evaluator.profile.get("rebuilds", 0)
-    for distance in [6.08, 6., 5.99, 5.86, 6.01]:
+    for distance in [6.08, 6.0, 5.99, 5.86, 6.01]:
         pair.positions[1, 0] = distance
         pair.calc = cpu
         e, f = pair.get_potential_energy(), pair.get_forces()
@@ -72,10 +86,11 @@ def test_metal_reverse_paths(calculators, monkeypatch):
         pytest.skip("unset SYMMETRIX_METAL_PARTS to test the default grouped path")
     assert grouped.evaluator.profile["reverse_groups"] > 0
     monkeypatch.setenv("SYMMETRIX_METAL_PARTS", "2")
-    split = MACEFoundation(os.environ["SYMMETRIX_TEST_MP_MEDIUM"], device="metal", dtype="float32")
-    a = Atoms("SrTiO3", cell=[3.905] * 3, pbc=True,
-              scaled_positions=[(0, 0, 0), (.5, .5, .5), (.5, .5, 0), (0, .5, .5), (.5, 0, .5)])
-    a.rattle(.03, seed=42)
+    split = MACEFoundation(
+        os.environ["SYMMETRIX_TEST_MP_MEDIUM"], device="metal", dtype="float32"
+    )
+    a = _unit_cell()
+    a.rattle(0.03, seed=42)
     a.calc = split
     forces, stress = a.get_forces(), a.get_stress()
     assert split.evaluator.profile["receiver_partitions"] == 2
@@ -87,7 +102,7 @@ def test_metal_reverse_paths(calculators, monkeypatch):
 def test_metal_rejects_invalid_graph(calculators):
     _, metal = calculators
     with pytest.raises(RuntimeError, match="closer"):
-        Atoms("O2", positions=[(0, 0, 0), (.49, 0, 0)], calculator=metal).get_forces()
+        Atoms("O2", positions=[(0, 0, 0), (0.49, 0, 0)], calculator=metal).get_forces()
     with pytest.raises(RuntimeError, match="not an element"):
         Atoms("H", calculator=metal).get_forces()
 
@@ -103,14 +118,17 @@ def test_metal_convolution_gather(calculators, monkeypatch):
     candidate = MACEFoundation(path, device="metal", dtype="float32", skin=0.5)
     assert legacy.evaluator.profile["reverse_groups"] == 3
     assert candidate.evaluator.profile["reverse_groups"] == 2
-    unit = Atoms("SrTiO3", cell=[3.905] * 3, pbc=True, scaled_positions=[
-        (0, 0, 0), (.5, .5, .5), (.5, .5, 0), (0, .5, .5), (.5, 0, .5)])
+    unit = _unit_cell()
     a = unit.repeat((5, 5, 5))
     a.cell[0, 2] += 0.1
     a.rattle(0.03, seed=43)
     for frame in (a, a[::-1], unit, a):
         frame.calc = legacy
-        energy, forces, stress = frame.get_potential_energies(), frame.get_forces(), frame.get_stress()
+        energy, forces, stress = (
+            frame.get_potential_energies(),
+            frame.get_forces(),
+            frame.get_stress(),
+        )
         frame.calc = candidate
         np.testing.assert_array_equal(frame.get_potential_energies(), energy)
         np.testing.assert_allclose(frame.get_forces(), forces, atol=1e-5, rtol=0)
@@ -120,18 +138,21 @@ def test_metal_convolution_gather(calculators, monkeypatch):
     assert not legacy.evaluator.profile.get("gather_calls")
 
 
-@pytest.mark.parametrize("name,c,lmax,nodes,basis,density,zbl", [
-    ("pretrained/mp-0-small", 128, 0, 128, 64, False, False),
-    ("pretrained/mp-0-large-package", 256, 1, 256, 64, False, False),
-    ("pretrained/mp-0-large-release", 128, 2, 128, 64, False, False),
-    ("pretrained/mp-0b-medium", 128, 1, 128, 64, False, True),
-    ("pretrained/mp-0b2-large", 128, 2, 128, 64, True, True),
-    ("pretrained/mpa-0-medium", 128, 1, 128, 64, True, True),
-    ("generated/off-small-shape", 96, 0, 96, 64, False, False),
-    ("generated/off-large-shape", 224, 2, 224, 64, False, False),
-    ("generated/mh-1-shape", 128, 1, 512, 96, True, False),
-    ("generated/radial32-medium", 128, 1, 128, 32, False, False),
-])
+@pytest.mark.parametrize(
+    "name,c,lmax,nodes,basis,density,zbl",
+    [
+        ("pretrained/mp-0-small", 128, 0, 128, 64, False, False),
+        ("pretrained/mp-0-large-package", 256, 1, 256, 64, False, False),
+        ("pretrained/mp-0-large-release", 128, 2, 128, 64, False, False),
+        ("pretrained/mp-0b-medium", 128, 1, 128, 64, False, True),
+        ("pretrained/mp-0b2-large", 128, 2, 128, 64, True, True),
+        ("pretrained/mpa-0-medium", 128, 1, 128, 64, True, True),
+        ("generated/off-small-shape", 96, 0, 96, 64, False, False),
+        ("generated/off-large-shape", 224, 2, 224, 64, False, False),
+        ("generated/mh-1-shape", 128, 1, 512, 96, True, False),
+        ("generated/radial32-medium", 128, 1, 128, 32, False, False),
+    ],
+)
 def test_metal_presets(name, c, lmax, nodes, basis, density, zbl):
     directory = os.environ.get("SYMMETRIX_TEST_PRESETS")
     if not directory:
@@ -141,13 +162,14 @@ def test_metal_presets(name, c, lmax, nodes, basis, density, zbl):
     metal = MACEFoundation(path, device="metal", dtype="float32", skin=0.5)
     info = metal.evaluator.build_info
     assert info["device"] == "metal" and info["dtype"] == "float32"
-    assert [int(info[k]) for k in ("channels", "L_max", "node_channels", "basis_width")] == [
-        c, lmax, nodes, basis]
+    assert [
+        int(info[k]) for k in ("channels", "L_max", "node_channels", "basis_width")
+    ] == [c, lmax, nodes, basis]
     assert [info[k] for k in ("gated", "density", "zbl")] == [
-        "yes" if v else "no" for v in (nodes != c, density, zbl)]
+        "yes" if v else "no" for v in (nodes != c, density, zbl)
+    ]
     assert metal.evaluator.profile["tensor_product_paths"] == [4, 10, 17][lmax]
-    atoms = Atoms("SrTiO3", cell=[3.905] * 3, pbc=True,
-                  scaled_positions=[(0, 0, 0), (.5, .5, .5), (.5, .5, 0), (0, .5, .5), (.5, 0, .5)])
+    atoms = _unit_cell()
     atoms.rattle(stdev=0.05, seed=42)
     rotated = atoms[[2, 0, 3, 1, 4]]
     rotated.rotate(37, (1, 2, 3), rotate_cell=True)

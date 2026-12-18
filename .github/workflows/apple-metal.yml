@@ -1,0 +1,64 @@
+name: Apple builds
+
+on:
+  push:
+    branches: [apple-metal]
+  pull_request:
+    branches: [apple-metal]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS (Metal ${{ matrix.metal }})
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        metal: ["OFF", "ON"]
+    env:
+      OMP_NUM_THREADS: "4"
+      OMP_MAX_ACTIVE_LEVELS: "1"
+      OMP_WAIT_POLICY: PASSIVE
+      VECLIB_MAXIMUM_THREADS: "1"
+      CMAKE_BUILD_PARALLEL_LEVEL: "4"
+    steps:
+      - uses: actions/checkout@v6
+      - name: Fetch the non-Kokkos dependencies
+        run: |
+          git submodule update --init --recursive --depth 1 -- \
+            libsymmetrix/external/gpu-lite libsymmetrix/external/json \
+            libsymmetrix/external/sphericart symmetrix/external/pybind11
+      - uses: astral-sh/setup-uv@v8.3.2
+        with:
+          python-version: "3.12"
+      - name: Build ASE extensions
+        run: |
+          brew install libomp
+          uv venv
+          uv pip install './symmetrix[test]' \
+            -Ccmake.define.OpenMP_ROOT="$(brew --prefix libomp)" \
+            -Ccmake.define.CMAKE_INSTALL_RPATH="$(brew --prefix libomp)/lib" \
+            -Ccmake.define.SYMMETRIX_KOKKOS=OFF \
+            -Ccmake.define.CMAKE_CUDA_COMPILER=OFF \
+            -Ccmake.define.SYMMETRIX_ACCELERATE=ON \
+            -Ccmake.define.SYMMETRIX_METAL=${{ matrix.metal }}
+      # Hosted machines can compile the extensions without exposing a physical GPU.
+      - name: Check the install and run tests that need no weights or GPU
+        run: |
+          source .venv/bin/activate
+          python -c "from symmetrix import _mace_foundation, _nequip_foundation"
+          otool -L "$(python -c 'from symmetrix import _mace_foundation as m; print(m.__file__)')" | grep 'libomp.dylib'
+          if [[ "${{ matrix.metal }}" == ON ]]; then
+            python -c "from symmetrix import _mace_polar_metal"
+          else
+            python -c "import importlib.util as u; assert u.find_spec('symmetrix._mace_polar_metal') is None"
+          fi
+          python -m pytest -q \
+            symmetrix/test/test_{cubic_spline,cubic_spline_set,multilayer_perceptron,multivariate_polynomial,tools,zbl}.py \
+            symmetrix/test/test_mace_foundation.py::test_neighbor_list \
+            symmetrix/test/test_mace_foundation_metal.py::test_metal_precision \
+            symmetrix/test/test_metal_families.py::{test_metal_precision,test_invalid_foundation_skin} \
+            symmetrix/test/test_polar_skin.py::{test_invalid_skin,test_polar_skin}

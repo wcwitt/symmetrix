@@ -1,0 +1,10 @@
+name: symmetrix-apple
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.12
+  - pip>=25
+  - cmake>=3.27
+  - ninja
+  - llvm-openmp=21
