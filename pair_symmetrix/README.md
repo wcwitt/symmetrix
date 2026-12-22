@@ -66,7 +66,7 @@ The default 256 spline points have proven sufficient for most observables. For v
   per GEMM over the whole system, so a single extremely close contact degrades all forces (use `float32` there).
 
 `symmetrix/nequip/foundation`:
-* is built for NequIP-OAM-S, M, L and XL (the GPU styles reject other shapes).
+* is built for NequIP-OAM-S, M, L (0.1 and 0.2) and XL (the GPU styles reject other shapes).
 * Extract them with `symmetrix_extract_nequip`, e.g.
   ```
   symmetrix_extract_nequip --model nequip.net:mir-group/NequIP-OAM-L:0.1 --chemical-symbols H O
