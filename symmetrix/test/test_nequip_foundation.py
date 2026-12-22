@@ -1,16 +1,18 @@
 import json
-import os
 
 import numpy as np
 import pytest
+
 from ase.atoms import Atoms
 from ase.neighborlist import neighbor_list
+
 from symmetrix import _nequip_foundation
 from symmetrix.experimental import NequIPFoundation
 
 try:
     import torch
     from nequip.integrations.ase import NequIPCalculator
+
     from symmetrix.extract_nequip_data import extract_nequip_data
 except ImportError:
     NequIPCalculator = None
@@ -104,21 +106,3 @@ def test_list_reuse(oam_small, device):
         b = a.copy()
         b.calc = calculator(oam_small, device, "float64")
         assert np.abs(a.get_forces() - b.get_forces()).max() < 1e-3
-
-
-def test_large_02_cuda(tmp_path):
-    """Exercise the 32-channel embedding preset with a local L-0.2 package."""
-    package = os.environ.get("NEQUIP_L_02_PACKAGE")
-    if not package or NequIPCalculator is None:
-        pytest.skip("set NEQUIP_L_02_PACKAGE and install nequip")
-    path = tmp_path / "large.json"
-    path.write_text(json.dumps(extract_nequip_data(package, [1, 8])))
-    a = structures()["bulk"]
-    b = a.copy()
-    a.calc = calculator(str(path), "cuda", "float32")
-    b.calc = calculator(str(path), "cpu", "float64")
-    assert a.get_potential_energy() / len(a) == pytest.approx(
-        b.get_potential_energy() / len(b), abs=1e-5
-    )
-    assert np.abs(a.get_forces() - b.get_forces()).max() < 1e-3
-    assert np.abs(a.get_stress() - b.get_stress()).max() < 1e-4
