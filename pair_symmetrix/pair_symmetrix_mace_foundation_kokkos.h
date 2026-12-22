@@ -78,6 +78,8 @@ class PairSymmetrixMACEFoundationKokkos : public Pair, public KokkosBase {
 
  protected:
   bool exchange;
+  double charge = 0, spin = 1;
+  void set_charge_spin();
   std::unique_ptr<MACEFoundationCuda<Precision, mixed>> mace;
   Kokkos::View<int*> mace_types, owner;
   Kokkos::View<double***,Kokkos::LayoutRight> H1_ex, H1_adj_ex;
@@ -98,7 +100,8 @@ class PairSymmetrixMACEFoundationKokkos : public Pair, public KokkosBase {
 
   cudaStream_t caller;
   cudaEvent_t ev_in, ev_out;
-  std::array<cudaGraphExec_t, 3> graphs{};
+  static constexpr int max_layers = 3;
+  std::array<cudaGraphExec_t, 2*max_layers - 1> graphs{};
   std::vector<const void*> captured;
   void check_errors();
 

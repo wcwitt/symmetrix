@@ -58,8 +58,12 @@ The default 256 spline points have proven sufficient for most observables. For v
 
 `symmetrix/mace/foundation`:
 * accepts the shapes of MACE-OFF23 small, medium and large, MACE-MP-0 small, medium and large, the medium MACE-MP-0b3
-  and MPA-0 models, the small and medium OMAT-0 models, MACE-MH-0 and MACE-MH-1, and models fine-tuned from them; it
-  rejects other models with the list of these shapes.
+  and MPA-0 models, the small and medium OMAT-0 models, MACE-MH-0 and MACE-MH-1, MACE-OMOL-0 (extra large), and models
+  fine-tuned from them; it rejects other models with the list of these shapes.
+* For models with a total charge and spin embedding (MACE-OMOL-0), `charge Q` and `spin S` after the mode set the total
+  charge and spin multiplicity of the system (default 0 and 1), e.g. `pair_style symmetrix/mace/foundation charge -1`.
+  Its files grow quickly with the number of elements (2.0 GB for H, C, N and O, 4.6 GB for ten elements, with 1024
+  spline points), so extract only the elements needed.
 * Extract them with `symmetrix_extract_mace` as usual (`--head omat_pbe` for MACE-MH-0 and MACE-MH-1).
 * `--r-min` sets the smallest separation the splines cover (default 0.5 A).
 * `float32-mixed` stores part of the second-layer splines in fp16 and runs its GEMMs on fp16 tensor cores with one scale

@@ -164,6 +164,11 @@ struct MACEFoundationCUDA : Evaluator {
     void compute_node_energies_forces(const Model<Precision>&, const Graph<Precision>&, const Atoms&, bool);
     void compute_edges(const Model<Precision>&, const Graph<Precision>&, const Atoms&);
     void compute_forces(const Model<Precision>&, const Graph<Precision>&, const Atoms&);
+    bool has_charge_spin() const override { return not mace.features.empty(); }
+    void set_charge_spin(double charge, double spin) override {
+        mace.set_charge_spin(charge, spin);
+        captured.clear();
+    }
 
     MACEFoundationCuda<Precision, mixed> mace;
     double skin;
@@ -279,6 +284,8 @@ double MACEFoundationCUDA<Precision, mixed>::compute_shape(int n, const double* 
         G.Phi1, G.A1, G.H1_adj, G.A1_adj, G.dPhi1, G.M0_adj, G.A0_adj, G.Phi0_adj, G.s0, G.s1, G.dot0, G.dot1,
         G.node_energies, mace.scan_storage.p, G.X0, G.X1, G.Tg, G.T_adj, G.X_adj, G.B1, G.B1_adj, G.M0s_adj,
         G.M1, G.M1_adj};
+    const auto buffers = mace.layer_buffers();
+    key.insert(key.end(), buffers.begin(), buffers.end());
     for (const auto& [b, e, t] : mace.segments)
         key.insert(key.end(), {(const void*)(long)b, (const void*)(long)e, (const void*)(long)t});
     const bool capture = key != captured;
@@ -312,11 +319,9 @@ void MACEFoundationCUDA<Precision, mixed>::compute_node_energies_forces(
         cudaGraph_t g;
         CHECK(cudaStreamBeginCapture(mace.stream, cudaStreamCaptureModeThreadLocal));
         compute_edges(M, G, A);
-        mace.template compute_first_layer<Sh>(M, G);
-        mace.template compute_second_layer<Sh>(M, G);
+        for (int t = 0; t < Sh::layers; ++t) mace.template compute_layer<Sh>(t, M, G);
         mace.template compute_readouts<Sh>(M, G);
-        mace.template reverse_second_layer<Sh>(M, G);
-        mace.template reverse_first_layer<Sh>(M, G);
+        for (int t = Sh::layers - 1; t >= 0; --t) mace.template reverse_layer<Sh>(t, M, G);
         compute_forces(M, G, A);
         CHECK(cudaStreamEndCapture(mace.stream, &g));
         CHECK(cudaGraphInstantiate(&graph, g, 0));

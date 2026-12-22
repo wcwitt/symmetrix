@@ -12,6 +12,12 @@ def _block(linear, i_in, i_out):
     raise RuntimeError(f"No path {i_in} -> {i_out} in {linear}.")
 
 
+def _bias(linear):
+    x = torch.zeros(1, linear.irreps_in.dim, dtype=torch.float64)
+    with torch.no_grad():
+        return linear(x)[0].numpy(force=True)
+
+
 def _gate_constants(gate):
     if hasattr(gate, "_scalar_cst"):
         return gate._scalar_cst, gate._gate_cst
@@ -30,19 +36,27 @@ def extract_mace_data_nonlinear(
     index = [zs.index(a) for a in atomic_numbers]
     T = len(index)
     eye = torch.eye(len(zs), dtype=torch.float64)
+    layers = len(model.interactions)
     if (
-        len(model.interactions) != 2
-        or not isinstance(model.interactions[1], type(model.interactions[0]))
+        layers not in (2, 3)
+        or any(
+            not isinstance(i, type(model.interactions[0])) for i in model.interactions
+        )
         or model.spherical_harmonics._lmax != 3
     ):
         raise RuntimeError(
-            "Only two-layer models of this interaction block with l_max 3 are supported."
+            "Only two- and three-layer models of this interaction block with l_max 3 are supported."
         )
-    inter_0, inter_1 = model.interactions
-    prod_0, prod_1 = model.products
+    if len(model.readouts) != (1 if layers == 3 else 2):
+        raise RuntimeError(
+            "Three-layer models need a single readout (use_last_readout_only), two-layer models two."
+        )
+    inter_0, inter_1 = model.interactions[:2]
+    prod_0, prod_1 = model.products[:2]
     scale = model.scale_shift.scale.item()
     shift = model.scale_shift.shift.item()
-    E = inter_0.linear_up.irreps_out.count("0e")
+    E = inter_1.linear_up.irreps_out.count("0e")
+    E0 = inter_0.linear_up.irreps_out.count("0e")
     N = model.node_embedding.linear.irreps_out.count("0e")
     L_max = prod_0.linear.irreps_out.lmax
     output = {
@@ -56,22 +70,66 @@ def extract_mace_data_nonlinear(
         "atomic_numbers": atomic_numbers,
         "num_elements": T,
     }
+    if layers == 3:
+        output["num_layers"] = 3
+    if layers == 3 or E0 != E:
+        output["num_channels_0"] = E0
     num_LM = (L_max + 1) ** 2
+    readout_1 = (
+        _block(model.readouts[0].linear, 0, 0) if layers == 2 else np.zeros((N, 1))
+    )
+    W_lin = [
+        [_block(p.linear, l, l) for l in range(p.linear.irreps_out.lmax + 1)]
+        for p in model.products
+    ]
+    W_up1 = [_block(inter_1.linear_up, l, l) for l in range(L_max + 1)]
+    if layers == 3:
+        inter_2 = model.interactions[2]
+        W_skip1 = [_block(inter_1.skip_tp, l, l) for l in range(L_max + 1)]
+        W_up2 = [_block(inter_2.linear_up, l, l) for l in range(L_max + 1)]
+        W_skip2 = _block(inter_2.skip_tp, 0, 0)
+
+    # quantities linear in the node features h0 of layer 0 (with no bias), as rows per element
+    def node_constants(h0):
+        with torch.no_grad():
+            hup = inter_0.linear_up(h0)
+            sc = inter_0.skip_tp(h0)[:, :N].numpy(force=True)
+            c = {
+                "H0_weights": hup.numpy(force=True),
+                "residual_0": inter_0.linear_res(hup).numpy(force=True)[:, : 4 * N],
+                "H1_bias": sc @ W_up1[0],
+            }
+            e = (scale * sc @ readout_1)[:, 0]
+            if hasattr(model, "embedding_readout"):
+                e = e + model.embedding_readout.linear(h0).numpy(force=True)[:, 0]
+        c["atomic_energies"] = e
+        if layers == 2:
+            c["H2_bias"] = sc @ _block(inter_1.skip_tp, 0, 0)
+        else:
+            c["H2_input_bias"] = sc @ W_skip1[0] @ W_up2[0]
+            c["H3_bias"] = sc @ W_skip1[0] @ W_skip2
+        return c
 
     with torch.no_grad():
         H0 = model.node_embedding(eye)
-        Hup0 = inter_0.linear_up(H0)
-        sc0 = inter_0.skip_tp(H0)[:, :N].numpy(force=True)
-        res0 = inter_0.linear_res(Hup0).numpy(force=True)
-        Hup0 = Hup0.numpy(force=True)
+    nc = node_constants(H0)
+    Hup0, res0 = nc["H0_weights"], nc["residual_0"]
 
-    readout_1 = _block(model.readouts[0].linear, 0, 0)
+    last = model.readouts[-1]
     output["atomic_energies"] = [
         torch.atleast_1d(model.atomic_energies_fn.atomic_energies.squeeze())[i].item()
         + shift
-        + scale * float(sc0[i] @ readout_1[:, 0])
+        + float(nc["atomic_energies"][i])
+        + (
+            scale * float(_bias(last.linear_2)[0])
+            if hasattr(last, "linear_mid")
+            else 0.0
+        )
         for i in index
     ]
+
+    if hasattr(model, "joint_embedding"):
+        output.update(_embedding(model, node_constants, N))
 
     from mace.modules.radial import ZBLBasis
 
@@ -93,11 +151,11 @@ def extract_mace_data_nonlinear(
     r_t = torch.tensor(r, dtype=torch.float64).unsqueeze(-1)
     alpha = [inter.alpha.item() for inter in model.interactions]
     beta = [inter.beta.item() for inter in model.interactions]
-    values = [[], []]
-    derivs = [[], []]
-    density_values = [[], []]
-    density_derivs = [[], []]
-    hidden = []
+    values = [[] for _ in range(layers)]
+    derivs = [[] for _ in range(layers)]
+    density_values = [[] for _ in range(layers)]
+    density_derivs = [[] for _ in range(layers)]
+    hidden = [[] for _ in range(layers)]
     for i in index:
         for j in index:
             bessels = model.radial_embedding(
@@ -125,34 +183,58 @@ def extract_mace_data_nonlinear(
                     D = (torch.tanh(inter.density_fn(feats) ** 2) * cutoff).numpy(
                         force=True
                     )[:, 0]
-                if layer == 0:
-                    hidden.append(
+                if layer == 0 or layers == 3:
+                    hidden[layer].append(
                         torch.cat([out[0] * cutoff, cutoff], dim=-1).numpy(force=True)
                     )
-                spl = CubicSpline(r, R, bc_type=bc_type)
-                values[layer].append(R.T.tolist())
-                derivs[layer].append(spl(r, 1).T.tolist())
+                if layers == 2:
+                    spl = CubicSpline(r, R, bc_type=bc_type)
+                    values[layer].append(R.T.tolist())
+                    derivs[layer].append(spl(r, 1).T.tolist())
                 spl = CubicSpline(r, D * beta[layer] / alpha[layer], bc_type=bc_type)
                 density_values[layer].append(spl(r).tolist())
                 density_derivs[layer].append(spl(r, 1).tolist())
     output["radial_spline_r_min"] = r_min
-    for layer in range(2):
-        output[f"radial_spline_values_{layer}"] = values[layer]
-        output[f"radial_spline_derivs_{layer}"] = derivs[layer]
+    for layer in range(layers):
+        if layers == 2:
+            output[f"radial_spline_values_{layer}"] = values[layer]
+            output[f"radial_spline_derivs_{layer}"] = derivs[layer]
         output[f"A{layer}_scaled"] = True
         output[f"A{layer}_spline_r_min"] = r_min
         output[f"A{layer}_spline_values"] = density_values[layer]
         output[f"A{layer}_spline_derivs"] = density_derivs[layer]
-    Hk, Rk = np.concatenate(hidden), np.concatenate([np.array(v).T for v in values[0]])
-    U = np.linalg.lstsq(Hk, Rk, rcond=None)[0].T
-    if np.linalg.norm(Hk @ U.T - Rk) > 1e-10 * np.linalg.norm(Rk):
-        raise RuntimeError("the radial MLP's last layer is not linear")
+
+    def last_linear(layer):
+        linear = list(model.interactions[layer].conv_tp_weights.modules())[-1]
+        W = linear.weight.numpy(force=True)
+        b = linear.bias.numpy(force=True)
+        return 2 * np.sqrt(np.pi) * np.hstack([W, b[:, None]])
+
+    if layers == 2:
+        Hk = np.concatenate(hidden[0])
+        Rk = np.concatenate([np.array(v).T for v in values[0]])
+        U = np.linalg.lstsq(Hk, Rk, rcond=None)[0].T
+        if np.linalg.norm(Hk @ U.T - Rk) > 1e-10 * np.linalg.norm(Rk):
+            raise RuntimeError("the radial MLP's last layer is not linear")
+    else:
+        U = last_linear(0)
     output["first_layer_weights"] = U.flatten().tolist()
-    output["first_layer_values"] = [h.T.tolist() for h in hidden]
+    output["first_layer_values"] = [h.T.tolist() for h in hidden[0]]
     output["first_layer_derivs"] = [
-        CubicSpline(r, h, bc_type=bc_type)(r, 1).T.tolist() for h in hidden
+        CubicSpline(r, h, bc_type=bc_type)(r, 1).T.tolist() for h in hidden[0]
     ]
     output["first_layer_basis_size"] = U.shape[1]
+    if layers == 3:
+        for layer in (1, 2):
+            W = last_linear(layer)
+            output[f"radial_hidden_weights_{layer}"] = W.flatten().tolist()
+            output[f"radial_hidden_values_{layer}"] = [
+                h.T.tolist() for h in hidden[layer]
+            ]
+            output[f"radial_hidden_derivs_{layer}"] = [
+                CubicSpline(r, h, bc_type=bc_type)(r, 1).T.tolist()
+                for h in hidden[layer]
+            ]
 
     ### ----- LAYER 0 -----
 
@@ -163,8 +245,8 @@ def extract_mace_data_nonlinear(
             (_block(inter_0.linear_1, l, l) / alpha[0]).flatten().tolist()
             for l in range(4)
         ]
-    ] * T
-    output["residual_0"] = [res0[i, : 4 * N].tolist() for i in index]
+    ] * (1 if layers == 3 else T)
+    output["residual_0"] = [res0[i].tolist() for i in index]
     cst_scalar, cst_gate = _gate_constants(inter_0.equivariant_nonlin)
     output["linear_2_0"] = [
         (_block(inter_0.linear_2, l, l) * (cst_scalar if l == 0 else cst_gate))
@@ -184,14 +266,12 @@ def extract_mace_data_nonlinear(
         )
     )
 
-    W_lin0 = [_block(prod_0.linear, l, l) for l in range(L_max + 1)]
-    W_up1 = [_block(inter_1.linear_up, l, l) for l in range(L_max + 1)]
     output["H1_weights"] = np.concatenate(
-        [(W_lin0[l] @ W_up1[l]).flatten() for l in range(L_max + 1)]
+        [(W_lin[0][l] @ W_up1[l]).flatten() for l in range(L_max + 1)]
     ).tolist()
-    output["H1_bias"] = [(sc0[i] @ W_up1[0]).tolist() for i in index]
+    output["H1_bias"] = [nc["H1_bias"][i].tolist() for i in index]
 
-    ### ----- LAYER 1 -----
+    ### ----- LAYERS AFTER THE FIRST -----
 
     logging.info("Phi1")
     tp = inter_1.conv_tp
@@ -221,6 +301,14 @@ def extract_mace_data_nonlinear(
                         Y,
                         torch.ones([1, len(tp.instructions) * E], dtype=torch.double),
                     )
+                    for inter in model.interactions[2:]:
+                        w = torch.ones(
+                            [1, len(tp.instructions) * E], dtype=torch.double
+                        )
+                        if not torch.equal(inter.conv_tp(H, Y, w), Phi):
+                            raise RuntimeError(
+                                "the tensor products of layers 1 and 2 must be equal"
+                            )
                     Phi_0 = []
                     for le in range(len(tp.instructions)):
                         start = sum(2 * Phi1_l[p] + 1 for p in range(le)) * E
@@ -244,57 +332,123 @@ def extract_mace_data_nonlinear(
         [Phi1_spec.index((lme, le, lm2)), lm1] for lme, (le, lm1, lm2) in terms
     ]
 
-    logging.info("layer 1")
-    output["A1_weights"] = [
-        (
-            np.vstack(
-                [
-                    _block(inter_1.linear_1, le, l)
-                    for le in range(len(Phi1_l))
-                    if Phi1_l[le] == l
-                ]
+    for layer in range(1, layers):
+        logging.info(f"layer {layer}")
+        inter = model.interactions[layer]
+        output[f"A{layer}_weights"] = [
+            (
+                np.vstack(
+                    [
+                        _block(inter.linear_1, le, l)
+                        for le in range(len(Phi1_l))
+                        if Phi1_l[le] == l
+                    ]
+                )
+                / alpha[layer]
             )
-            / alpha[1]
+            .flatten()
+            .tolist()
+            for l in range(4)
+        ]
+        output[f"residual_{layer}_weights"] = np.concatenate(
+            [_block(inter.linear_res, l, l).flatten() for l in range(L_max + 1)]
+        ).tolist()
+        cst_scalar, cst_gate = _gate_constants(inter.equivariant_nonlin)
+        output[f"linear_2_{layer}"] = [
+            (_block(inter.linear_2, l, l) * (cst_scalar if l == 0 else cst_gate))
+            .flatten()
+            .tolist()
+            for l in range(4)
+        ]
+        prod = model.products[layer]
+        output.update(
+            symmetric_contraction(
+                layer,
+                prod.symmetric_contractions,
+                agnostic(prod.symmetric_contractions),
+            )
         )
-        .flatten()
-        .tolist()
-        for l in range(4)
-    ]
-    output["residual_1_weights"] = np.concatenate(
-        [_block(inter_1.linear_res, l, l).flatten() for l in range(L_max + 1)]
-    ).tolist()
-    cst_scalar, cst_gate = _gate_constants(inter_1.equivariant_nonlin)
-    output["linear_2_1"] = [
-        (_block(inter_1.linear_2, l, l) * (cst_scalar if l == 0 else cst_gate))
-        .flatten()
-        .tolist()
-        for l in range(4)
-    ]
-    output.update(
-        symmetric_contraction(
-            1,
-            prod_1.symmetric_contractions,
-            agnostic(prod_1.symmetric_contractions),
-        )
-    )
 
-    ### ----- H2 AND READOUTS -----
+    ### ----- LAYER INPUTS AND READOUTS -----
 
-    W_skip1 = _block(inter_1.skip_tp, 0, 0)
-    output["H2_weights_for_M0"] = [(W_lin0[0] @ W_skip1).flatten().tolist()] * T
-    output["H2_bias"] = [(sc0[i] @ W_skip1).tolist() for i in index]
-    output["H2_weights_for_M1"] = _block(prod_1.linear, 0, 0).flatten().tolist()
+    if layers == 2:
+        W_skip1 = _block(inter_1.skip_tp, 0, 0)
+        output["H2_weights_for_M0"] = [(W_lin[0][0] @ W_skip1).flatten().tolist()] * T
+        output["H2_bias"] = [nc["H2_bias"][i].tolist() for i in index]
+        output["H2_weights_for_M1"] = W_lin[1][0].flatten().tolist()
+    else:
+        output["H2_input_weights_for_M1"] = np.concatenate(
+            [(W_lin[1][l] @ W_up2[l]).flatten() for l in range(L_max + 1)]
+        ).tolist()
+        output["H2_input_weights_for_M0"] = np.concatenate(
+            [(W_lin[0][l] @ W_skip1[l] @ W_up2[l]).flatten() for l in range(L_max + 1)]
+        ).tolist()
+        output["H2_input_bias"] = [nc["H2_input_bias"][i].tolist() for i in index]
+        output["H3_weights_for_M0"] = [
+            (W_lin[0][0] @ W_skip1[0] @ W_skip2).flatten().tolist()
+        ]
+        output["H3_weights_for_M1"] = (W_lin[1][0] @ W_skip2).flatten().tolist()
+        output["H3_weights_for_M2"] = W_lin[2][0].flatten().tolist()
+        output["H3_bias"] = [nc["H3_bias"][i].tolist() for i in index]
     output["readout_1_weights_for_M0"] = (
-        scale * (W_lin0[0] @ readout_1)[:, 0]
+        scale * (W_lin[0][0] @ readout_1)[:, 0]
     ).tolist()
-    output["readout_2_weights_1"] = (
-        _block(model.readouts[1].linear_1, 0, 0).T.flatten().tolist()
-    )
+    output["readout_2_weights_1"] = _block(last.linear_1, 0, 0).T.flatten().tolist()
+    if hasattr(last, "linear_mid"):
+        output["readout_2_weights_mid"] = (
+            _block(last.linear_mid, 0, 0).T.flatten().tolist()
+        )
+        output["readout_2_bias_mid"] = _bias(last.linear_mid).tolist()
     output["readout_2_weights_2"] = (
-        scale * _block(model.readouts[1].linear_2, 0, 0).T.flatten()
+        scale * _block(last.linear_2, 0, 0).T.flatten()
     ).tolist()
-    act = model.readouts[1].non_linearity.acts[0]
+    act = last.non_linearity.acts[0]
     if act.f is not torch.nn.functional.silu:
         raise RuntimeError("Only SiLU readout activations are supported.")
     output["readout_2_scale_factor"] = act.cst
     return output
+
+
+def _embedding(model, node_constants, N):
+    """Total charge and spin: the node features of layer 0 are h0 + g with
+    g = SiLU(P [e_1(x_1); e_2(x_2); ...]), e_k the embedding tables. Every
+    per-element constant c that is linear in h0 gains D_c g; D_c is stored."""
+    embedding = model.joint_embedding
+    project = list(embedding.project)
+    if (
+        len(project) != 2
+        or not isinstance(project[1], torch.nn.SiLU)
+        or project[0].bias is not None
+    ):
+        raise RuntimeError(
+            "Only joint embeddings projected by Linear (no bias) + SiLU are supported."
+        )
+    features = []
+    for name, spec in embedding.specs.items():
+        if spec["type"] != "categorical" or spec["per"] != "graph":
+            raise RuntimeError(
+                f"The embedding of {name} must be categorical and per graph."
+            )
+        if name not in ("total_charge", "total_spin"):
+            raise RuntimeError(
+                f"Only total_charge and total_spin embeddings are supported, not {name}."
+            )
+        features.append(
+            {
+                "name": name,
+                "offset": int(spec.get("offset", 0)),
+                "weights": embedding.embedders[name].weight.numpy(force=True).tolist(),
+            }
+        )
+    with torch.no_grad():
+        maps = node_constants(torch.eye(N, dtype=torch.float64))
+    return {
+        "embedding": {
+            "features": features,
+            "projection": project[0].weight.numpy(force=True).tolist(),
+        },
+        "embedding_maps": {
+            k: (np.atleast_2d(v.T) if v.ndim == 2 else v[None, :]).tolist()
+            for k, v in maps.items()
+        },
+    }

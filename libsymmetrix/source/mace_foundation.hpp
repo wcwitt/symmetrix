@@ -38,6 +38,7 @@ int num_channels_node;
 double r_cut;
 int L_max, num_LM;
 int num_lme;
+int num_layers;
 bool gated, ordered;
 std::vector<int> atomic_numbers;
 std::vector<double> atomic_energies;
@@ -52,11 +53,9 @@ std::unique_ptr<std::atomic_flag[]> locks;
 
 // Node energies and forces
 std::vector<double> node_energies;
-template <class Sh> void compute_first_layer();
-template <class Sh> void compute_second_layer();
+template <class Sh> void compute_layer(int);
 template <class Sh> void compute_readouts();
-template <class Sh> void reverse_second_layer();
-template <class Sh> void reverse_first_layer();
+template <class Sh> void reverse_layer(int);
 
 // ZBL
 bool has_zbl;
@@ -71,59 +70,58 @@ int NB, K0;
 std::vector<Precision> basis;
 
 // A0
-Floats Phi0, Phi0_adj, A0, A0_adj;
+Floats Phi0, Phi0_adj;
 Weight Q;
+bool agnostic_Q;
+int num_channels_0, first_nb, first_width[4];
+std::vector<double> first_U, first_A0w;
+void build_Q(const std::vector<double>&);
 
-// A0 rescaling
-std::vector<Precision> A0_splines;
-Floats s0, dot0;
-
-// M0
-std::vector<Precision> M0_weights;
-Floats M0, M0_adj;
-
-// H1
-Weight H1_weights;
-std::vector<Precision> H1_bias;
-Floats H1, H1_adj;
-
-// Phi1
-Floats R1, Phi1, dPhi1;
-
-// A1
-Weight A1_weights;
-std::vector<long> A1_weights_offset;
-Floats A1, A1_adj;
-
-// A1 rescaling
-std::vector<Precision> A1_splines;
-Floats s1, dot1;
-
-// M1
-std::vector<Precision> M1_weights;
-Floats M1, M1_adj;
+// Layers
+struct Layer {
+    Weight H_weights, H_weights_for_M0, A_weights, linear_2, residual_weights;
+    std::vector<long> A_weights_offset;
+    std::vector<Precision> H_bias, R, A_splines, M_weights, z_weights;
+    Floats H, H_adj, A, A_adj, s, dot, X, B, B_adj, M, M_adj, Ms_adj;
+};
+std::vector<Layer> layers;
+template <class Sh> void compute_first_layer();
+template <class Sh> void reverse_first_layer();
+template <class Sh> void product(int);
+template <class Sh> void product_reverse(int);
+template <class Sh> void next_input(int);
+template <class Sh> void input_reverse(int);
+Floats Phi1, dPhi1;
 
 // Gates
-Weight linear_2_0, linear_2_1, residual_1_weights;
 std::vector<Precision> residual_0;
-Floats Tg, T_adj, X0, X1, X_adj, B1, B1_adj;
+Floats Tg, T_adj, X_adj;
 template <class Sh, class Rows> void gate_inputs(int, int, int, Precision, Rows, Rows);
-template <class Sh> void gate(int, const Weight&, Floats&);
-template <class Sh> void gate_reverse(int, const Weight&);
+template <class Sh> void gate(int);
+template <class Sh> void gate_reverse(int);
 
 // Readouts
-std::vector<Precision> z_weights_for_M0, z_weights_for_M1, z_bias;
-std::vector<Precision> readout_1_weights_for_M0, readout_2_weights_2;
+std::vector<Precision> z_bias;
+std::vector<Precision> readout_1_weights_for_M0, readout_2_weights_2, readout_2_weights_mid, readout_2_bias_mid;
+std::vector<double> readout_2_weights_1;
 Precision readout_2_scale_factor;
-Floats M0s_adj;
+
+// Total charge and spin multiplicity
+struct Feature { std::string name; long offset, rows; std::vector<double> table; };
+struct Constant { std::string key; std::vector<double> base, map; };
+std::vector<Feature> features;
+std::vector<double> projection;
+std::vector<Constant> constants;
+void set_charge_spin(double, double);
+void set_constant(const std::string&, const std::vector<double>&);
 
 // Matrix products
-struct Product { int m, n, k; const Precision* a; int lda; const Precision* b; Precision* c; int ldc; };
+struct Product { int m, n, k; const Precision* a; int lda; const Precision* b; Precision* c; int ldc; bool add; };
 std::vector<Product> queue;
 void gemm(bool trans, int m, int n, int k, const Precision* a, int lda, const Weight& W, long offset,
-          Precision* c, int ldc)
+          Precision* c, int ldc, bool add = false)
 {
-    if (m > 0) queue.push_back({m, n, k, a, lda, (trans ? W.tw : W.w).data() + offset, c, ldc});
+    if (m > 0) queue.push_back({m, n, k, a, lda, (trans ? W.tw : W.w).data() + offset, c, ldc, add});
 }
 void products();
 void set_weight(Weight&, const std::vector<Precision>&, const std::vector<std::array<long, 3>>&);
@@ -231,7 +229,6 @@ inline Edge<real> edge(int K, real r_min, real inv_h, const real* geometry, cons
 
 constexpr int V = 8;
 constexpr int TW = 32;
-using T1 = Tables<0>;
 template <class Sh> constexpr int path_l1(int p) {
     for (const Term& t : Sh::terms) if (t.path == p) return lm_l(t.lm1);
     return 0;
@@ -478,12 +475,12 @@ template <class Precision>
 template <class Sh>
 void MACEFoundation<Precision>::compute_first_layer()
 {
-    constexpr int C = Sh::C;
     constexpr int CN = Sh::CN;
     const int T = num_elements;
     const Precision rmin = Precision(r_min);
     const Precision inv_h = Precision(1/h);
     auto edge_of = [&](int e) { return edge(K, rmin, inv_h, geometry.data(), row_pair.data(), e); };
+    Layer& ly = layers[0];
 
     // A0
     // \Phi^{(0)}_{i,lm,bn} = \sum_{j:a_j=b} \beta_{a_ib,n}(r_{ij}) Y_{lm}(\hat{\mathbf{r}}_{ij})
@@ -492,8 +489,8 @@ void MACEFoundation<Precision>::compute_first_layer()
     // s^{(0)}_i = 1 + \sum_j \rho^{(0)}_{a_ia_j}(r_{ij}),  \tilde{A}^{(0)}_{i,klm} = A^{(0)}_{i,klm} / s^{(0)}_i
     const long ar = gated ? num_lm + 3 : num_lm;
     Phi0.resize((long)N*16*K0);
-    A0.resize((long)N*ar*CN);
-    s0.resize(N);
+    ly.A.resize((long)N*ar*CN);
+    ly.s.resize(N);
 #pragma omp parallel
     {
     std::vector<Precision> Sb;
@@ -514,7 +511,8 @@ void MACEFoundation<Precision>::compute_first_layer()
                 for (int lm = 0; lm < 16; ++lm) Sb[16L*i + lm] = Precision(sh_norm(lm))*q.S[lm];
 #pragma omp simd
                 for (int f = 0; f < NB; ++f) beta[(long)i*NB + f] = cubic(blk, NB, f, q.t);
-                if (not A0_splines.empty()) sum += cubic(A0_splines.data() + ((long)q.pair*K + q.knot)*4, 1, 0, q.t);
+                if (not ly.A_splines.empty())
+                    sum += cubic(ly.A_splines.data() + ((long)q.pair*K + q.knot)*4, 1, 0, q.t);
             }
             for (int lm0 = 0; lm0 < 16; lm0 += 4)
                 for (int f0 = 0; f0 < NB; f0 += 16) {
@@ -526,72 +524,50 @@ void MACEFoundation<Precision>::compute_first_layer()
                     for (int r = 0; r < 4; ++r) std::copy_n(c[r], 16, Phi0.data() + row(lm0 + r, nn, N)*K0 + b*NB + f0);
                 }
         }
-        s0[nn] = 1 + sum;
+        ly.s[nn] = 1 + sum;
     }
     }
     for (int l = 0; l < 4; ++l)
         for (const auto& [b, e, t] : segments) {
             const long r0 = (long)N*l*l + (long)b*(2*l+1);
-            gemm(false, (e - b)*(2*l+1), Sh::width(l), K0, Phi0.data() + r0*K0, K0, Q, q_off<Sh>(K0, t, l),
-                 A0.data() + a_off<Sh>(l, r0, N), Sh::width(l));
+            gemm(false, (e - b)*(2*l+1), Sh::width(l), K0, Phi0.data() + r0*K0, K0,
+                 Q, q_off<Sh>(K0, agnostic_Q ? 0 : t, l), ly.A.data() + a_off<Sh>(l, r0, N), Sh::width(l));
         }
     products();
 
     // gate
     // G_{i,klm} = \tilde{A}^{(0)}_{i,klm} + \delta_{l0} r_{a_i,k},  T_{i,k00} = G_{i,k00} \sigma(G_{i,k00}),  T_{i,klm} = G_{i,klm} \sigma(G_{i,(lC_N+k)00}) (l > 0)
     // X^{(0)}_{i,klm} = \sum_{k'} w_{l,kk'} T_{i,k'lm}
-    if constexpr (Sh::gated) gate<Sh>(0, linear_2_0, X0);
+    if constexpr (Sh::gated) gate<Sh>(0);
 
     // M0
     // M^{(0)}_{i,klm} = \sum_{\nu\mathbf{l}'\mathbf{m}'} w_{a_iklm,\nu\mathbf{l}'\mathbf{m}'} \prod_{\xi=1}^{\nu} \tilde{A}^{(0)}_{i,kl'_\xi m'_\xi},  X^{(0)} for \tilde{A}^{(0)} if gated
-    M0.resize((long)N*Sh::num_LM*CN);
-#pragma omp parallel for schedule(static)
-    for (int nn = 0; nn < N; ++nn) {
-        const Precision inv = Sh::gated ? 1.f : 1/s0[nn];
-        const Precision* xin = Sh::gated ? X0.data() : A0.data();
-        for (int k0 = 0; k0 < CN; k0 += V) {
-            Precision v[Sh::num_values*V];
-            Precision wt[Sh::num_m*V];
-            Precision out[Sh::num_LM*V] = {};
-            for (int lm = 0; lm < num_lm; ++lm)
-                for (int w = 0; w < V; ++w) v[lm*V + w] = xin[row(lm, nn, N)*CN + k0 + w]*inv;
-            for (int e = 0; e < Sh::num_m; ++e)
-                for (int w = 0; w < V; ++w) wt[e*V + w] = M0_weights[((long)elem[nn]*Sh::num_m + e)*CN + k0 + w];
-            tree_eval<Sh, V>(wt, v, out);
-            for (int LM = 0; LM < Sh::num_LM; ++LM)
-                for (int w = 0; w < V; ++w) M0[row(LM, nn, N)*CN + k0 + w] = out[LM*V + w];
-        }
-    }
+    product<Sh>(0);
 
     // H1
     // H^{(1)}_{i,klm} = \sum_{k'} w_{kl,k'} M^{(0)}_{i,k'lm} + \delta_{l0} b^{(1)}_{a_i,k}
-    H1.resize((long)NR*Sh::num_LM*C);
-    for (int L = 0; L <= Sh::L_max; ++L)
-        gemm(false, N*(2*L+1), C, CN, M0.data() + (long)N*L*L*CN, CN, H1_weights, (long)L*CN*C,
-             H1.data() + (long)NR*L*L*C, C);
-    products();
-    if (not H1_bias.empty())
-        for (int nn = 0; nn < N; ++nn)
-            for (int k = 0; k < C; ++k) H1[(long)nn*C + k] += H1_bias[(long)elem[nn]*C + k];
+    next_input<Sh>(0);
 }
 
 template <class Precision>
 template <class Sh>
-void MACEFoundation<Precision>::compute_second_layer()
+void MACEFoundation<Precision>::compute_layer(const int t)
 {
+    if (t == 0) return compute_first_layer<Sh>();
     constexpr int C = Sh::C;
     constexpr int CN = Sh::CN;
     const Precision rmin = Precision(r_min);
     const Precision inv_h = Precision(1/h);
     constexpr int F = Sh::num_paths*C;
     auto edge_of = [&](int e) { return edge(K, rmin, inv_h, geometry.data(), row_pair.data(), e); };
+    Layer& ly = layers[t];
 
     // Phi1
     // \Phi^{(1)}_{i,klm\eta} = \sum_j \sum_{l_1m_1l_2m_2} C^{lm\eta}_{l_1m_1l_2m_2} R^{(1)}_{a_ia_j,kl\eta l_1l_2}(r_{ij}) Y_{l_1m_1}(\hat{\mathbf{r}}_{ij}) H^{(1)}_{j,kl_2m_2}
     // A1 scaling
     // s^{(1)}_i = 1 + \sum_j \rho^{(1)}_{a_ia_j}(r_{ij}),  \tilde{A}^{(1)}_{i,klm} = A^{(1)}_{i,klm} / s^{(1)}_i
     Phi1.resize((long)N*Sh::num_lme*C);
-    s1.resize(N);
+    ly.s.resize(N);
 #pragma omp parallel
     {
         std::vector<Precision> cs;
@@ -611,12 +587,13 @@ void MACEFoundation<Precision>::compute_second_layer()
             for (int i = 0; i < ne; ++i) {
                 const Edge<Precision> q = edge_of(start[nn] + i);
                 stage_cs<Sh>(q.S, i, ne, cs.data());
-                tb[i] = R1.data() + ((long)q.pair*K + q.knot)*4*F;
+                tb[i] = ly.R.data() + ((long)q.pair*K + q.knot)*4*F;
                 xt[i] = q.t;
                 jr[i] = q.row;
-                if (not A1_splines.empty()) sum += cubic(A1_splines.data() + ((long)q.pair*K + q.knot)*4, 1, 0, q.t);
+                if (not ly.A_splines.empty())
+                    sum += cubic(ly.A_splines.data() + ((long)q.pair*K + q.knot)*4, 1, 0, q.t);
             }
-            s1[nn] = 1 + sum;
+            ly.s[nn] = 1 + sum;
             for (int lme = 0; lme < Sh::num_lme; ++lme) out[lme] = Phi1.data() + phi1_row<Sh>(lme, nn, N)*C;
             for (int c = 0; c < C/V; c += 4) {
                 Precision acc4[Sh::num_lme][4*V] = {};
@@ -630,7 +607,7 @@ void MACEFoundation<Precision>::compute_second_layer()
 #pragma omp simd
                                 for (int w = 0; w < V; ++w) r[w] = cubic(b, V, w, xt[i]);
                             }
-                    fwd_paths<Sh>(c, i0, i1, ne, cs.data(), Rb.data(), jr.data(), H1.data(), NR, acc4);
+                    fwd_paths<Sh>(c, i0, i1, ne, cs.data(), Rb.data(), jr.data(), ly.H.data(), NR, acc4);
                 }
                 for (int lme = 0; lme < Sh::num_lme; ++lme) std::copy_n(acc4[lme], 4*V, out[lme] + c*V);
             }
@@ -640,46 +617,29 @@ void MACEFoundation<Precision>::compute_second_layer()
     // A1
     // A^{(1)}_{i,klm} = \sum_{k'\eta'} w_{kl,k'\eta'} \Phi^{(1)}_{i,k'lm\eta'}
     const long ar = gated ? num_lm + 3 : num_lm;
-    A1.resize((long)N*ar*CN);
+    ly.A.resize((long)N*ar*CN);
     for (int l = 0; l < 4; ++l)
         gemm(false, N*(2*l+1), Sh::width(l), Sh::num_e(l)*C, Phi1.data() + (long)N*Sh::lme_offset(l)*C, Sh::num_e(l)*C,
-             A1_weights, A1_weights_offset[l],
-             A1.data() + a_off<Sh>(l, (long)N*l*l, N), Sh::width(l));
+             ly.A_weights, ly.A_weights_offset[l],
+             ly.A.data() + a_off<Sh>(l, (long)N*l*l, N), Sh::width(l));
     products();
 
     // gate
     // G_{i,klm} = \tilde{A}^{(1)}_{i,klm} + \sum_{k'} w_{kl,k'} H^{(1)}_{i,k'lm},  T_{i,k00} = G_{i,k00} \sigma(G_{i,k00}),  T_{i,klm} = G_{i,klm} \sigma(G_{i,(lC_N+k)00}) (l > 0)
     // X^{(1)}_{i,klm} = \sum_{k'} w_{l,kk'} T_{i,k'lm}
     if constexpr (Sh::gated) {
-        B1.resize((long)N*(4 + num_LM - 1)*CN);
+        ly.B.resize((long)N*(4 + num_LM - 1)*CN);
         for (int L = 0; L <= Sh::L_max; ++L)
-            gemm(false, N*(2*L+1), Sh::width(L), C, H1.data() + (long)NR*L*L*C, C, residual_1_weights, r_off<Sh>(L),
-                 B1.data() + a_off<Sh>(L, (long)N*L*L, N), Sh::width(L));
+            gemm(false, N*(2*L+1), Sh::width(L), C, ly.H.data() + (long)NR*L*L*C, C, ly.residual_weights, r_off<Sh>(L),
+                 ly.B.data() + a_off<Sh>(L, (long)N*L*L, N), Sh::width(L));
         products();
-        gate<Sh>(1, linear_2_1, X1);
+        gate<Sh>(t);
     }
 
     // M1
     // M^{(1)}_{i,k} = \sum_{\nu\mathbf{l}'\mathbf{m}'} w_{a_ik,\nu\mathbf{l}'\mathbf{m}'} \prod_{\xi=1}^{\nu} \tilde{A}^{(1)}_{i,kl'_\xi m'_\xi},  X^{(1)} for \tilde{A}^{(1)} if gated
-    M1.resize((long)N*CN);
-#pragma omp parallel for schedule(static)
-    for (int nn = 0; nn < N; ++nn) {
-        const int t = elem[nn];
-        const Precision inv = Sh::gated ? 1.f : 1/s1[nn];
-        const Precision* xin = Sh::gated ? X1.data() : A1.data();
-        for (int k0 = 0; k0 < CN; k0 += TW) {
-            Precision v[T1::num_values*TW];
-            Precision wt[T1::num_m*TW];
-            Precision m1[TW] = {};
-            for (int lm = 0; lm < num_lm; ++lm)
-#pragma omp simd
-                for (int w = 0; w < TW; ++w) v[lm*TW + w] = xin[row(lm, nn, N)*CN + k0 + w]*inv;
-            for (int e = 0; e < T1::num_m; ++e)
-                std::copy_n(M1_weights.data() + ((long)t*T1::num_m + e)*CN + k0, TW, wt + e*TW);
-            tree_eval<T1, TW>(wt, v, m1);
-            std::copy_n(m1, TW, M1.data() + (long)nn*CN + k0);
-        }
-    }
+    product<Sh>(t);
+    if (t + 1 < Sh::layers) next_input<Sh>(t);
 }
 
 template <class Precision>
@@ -737,118 +697,101 @@ void MACEFoundation<Precision>::compute_readouts()
     // readouts
     // E_i += E^{(0)}_{a_i} + \sum_k w_k M^{(0)}_{i,k00} + \mathrm{MLP}(\{H^{(2)}_{i,k}\}),  \mathrm{MLP} = \sum_h w_h c\, z_{i,h} \sigma(z_{i,h})
     // \bar{M}^{(0)}_{i,k00} = w_k,  \bar{z}_{i,h} = w_h c\, \sigma(z_{i,h}) (1 + z_{i,h} (1 - \sigma(z_{i,h})))
-    M1_adj.resize((long)N*CN);
-    M0s_adj.resize((long)N*CN);
+    for (int t = 0; t < Sh::layers; ++t) layers[t].Ms_adj.resize((long)N*CN);
 #pragma omp parallel for schedule(static)
     for (int nn = 0; nn < N; ++nn) {
-        const int t = elem[nn];
-        const Precision* hin = M0.data() + (long)nn*CN;
-        const Precision* m1 = M1.data() + (long)nn*CN;
-        const Precision* fh = z_weights_for_M0.data() + (long)t*16*CN;
+        const int a = elem[nn];
+        const Precision* m[Sh::layers];
+        const Precision* fh[Sh::layers];
+        for (int t = 0; t < Sh::layers; ++t) {
+            m[t] = layers[t].M.data() + (long)nn*CN;
+            fh[t] = layers[t].z_weights.data() + (t == 0 ? (long)a*16*CN : 0);
+        }
         Precision part[17][TW] = {};
         for (int k0 = 0; k0 < CN; k0 += TW) {
             for (int hh = 0; hh < 16; ++hh)
 #pragma omp simd
                 for (int w = 0; w < TW; ++w)
-                    part[hh][w] += hin[k0 + w]*fh[hh*CN + k0 + w] + m1[k0 + w]*z_weights_for_M1[hh*CN + k0 + w];
+                    part[hh][w] += m[0][k0 + w]*fh[0][hh*CN + k0 + w] + m[1][k0 + w]*fh[1][hh*CN + k0 + w];
+            for (int t = 2; t < Sh::layers; ++t)
+                for (int hh = 0; hh < 16; ++hh)
 #pragma omp simd
-            for (int w = 0; w < TW; ++w) part[16][w] += readout_1_weights_for_M0[k0 + w]*hin[k0 + w];
+                    for (int w = 0; w < TW; ++w) part[hh][w] += m[t][k0 + w]*fh[t][hh*CN + k0 + w];
+#pragma omp simd
+            for (int w = 0; w < TW; ++w) part[16][w] += readout_1_weights_for_M0[k0 + w]*m[0][k0 + w];
         }
+        const bool mid = not readout_2_weights_mid.empty();
+        Precision y[16];
         Precision gz[16];
         Precision p16 = 0;
         for (int w = 0; w < TW; ++w) p16 += part[16][w];
-        double En = atomic_energies[t] + p16;
+        double En = atomic_energies[a] + p16;
         for (int hh = 0; hh < 16; ++hh) {
-            Precision z = z_bias[t*16 + hh];
+            Precision z = z_bias[a*16 + hh];
             for (int w = 0; w < TW; ++w) z += part[hh][w];
             const Precision sg = 1/(1 + std::exp(-z));
-            En += (double)readout_2_weights_2[hh]*(readout_2_scale_factor*z*sg);
-            gz[hh] = readout_2_weights_2[hh]*readout_2_scale_factor*sg*(1 + z*(1 - sg));
+            const Precision w2 = mid ? 1 : readout_2_weights_2[hh];
+            y[hh] = readout_2_scale_factor*z*sg;
+            if (not mid) En += (double)w2*y[hh];
+            gz[hh] = w2*readout_2_scale_factor*sg*(1 + z*(1 - sg));
+        }
+        if (mid) {
+            Precision gy[16] = {};
+            for (int j = 0; j < 16; ++j) {
+                Precision u = readout_2_bias_mid[j];
+                for (int hh = 0; hh < 16; ++hh) u += readout_2_weights_mid[j*16 + hh]*y[hh];
+                const Precision sg = 1/(1 + std::exp(-u));
+                En += (double)readout_2_weights_2[j]*(readout_2_scale_factor*u*sg);
+                const Precision gu = readout_2_weights_2[j]*readout_2_scale_factor*sg*(1 + u*(1 - sg));
+                for (int hh = 0; hh < 16; ++hh) gy[hh] += readout_2_weights_mid[j*16 + hh]*gu;
+            }
+            for (int hh = 0; hh < 16; ++hh) gz[hh] *= gy[hh];
         }
         node_energies[nn] += En;
         for (int k0 = 0; k0 < CN; k0 += TW) {
-            Precision aH[TW];
-            Precision aM[TW] = {};
-            std::copy_n(readout_1_weights_for_M0.data() + k0, TW, aH);
+            Precision g[Sh::layers][TW] = {};
+            std::copy_n(readout_1_weights_for_M0.data() + k0, TW, g[0]);
             for (int hh = 0; hh < 16; ++hh)
+                for (int t = 0; t < Sh::layers; ++t)
 #pragma omp simd
-                for (int w = 0; w < TW; ++w) {
-                    aH[w] += gz[hh]*fh[hh*CN + k0 + w];
-                    aM[w] += gz[hh]*z_weights_for_M1[hh*CN + k0 + w];
-                }
-            std::copy_n(aH, TW, M0s_adj.data() + (long)nn*CN + k0);
-            std::copy_n(aM, TW, M1_adj.data() + (long)nn*CN + k0);
+                    for (int w = 0; w < TW; ++w) g[t][w] += gz[hh]*fh[t][hh*CN + k0 + w];
+            for (int t = 0; t < Sh::layers; ++t) std::copy_n(g[t], TW, layers[t].Ms_adj.data() + (long)nn*CN + k0);
         }
     }
 }
 
 template <class Precision>
 template <class Sh>
-void MACEFoundation<Precision>::reverse_second_layer()
+void MACEFoundation<Precision>::reverse_layer(const int t)
 {
+    if (t == 0) return reverse_first_layer<Sh>();
     constexpr int C = Sh::C;
-    constexpr int CN = Sh::CN;
     const Precision rmin = Precision(r_min);
     const Precision inv_h = Precision(1/h);
     constexpr int F = Sh::num_paths*C;
     auto edge_of = [&](int e) { return edge(K, rmin, inv_h, geometry.data(), row_pair.data(), e); };
+    Layer& ly = layers[t];
 
     // M1
     // \bar{\tilde{A}}^{(1)}_{i,klm} = \bar{M}^{(1)}_{i,k} \partial M^{(1)}_{i,k} / \partial \tilde{A}^{(1)}_{i,klm},  \bar{X}^{(1)} for \bar{\tilde{A}}^{(1)} if gated
     // \bar{A}^{(1)}_{i,klm} = \bar{\tilde{A}}^{(1)}_{i,klm} / s^{(1)}_i,  d^{(1)}_i = \sum_{klm} \bar{\tilde{A}}^{(1)}_{i,klm} \tilde{A}^{(1)}_{i,klm} / s^{(1)}_i
-    const long ar = gated ? num_lm + 3 : num_lm;
-    A1_adj.resize((long)N*ar*CN);
-    dot1.resize(N);
-    if constexpr (Sh::gated) X_adj.resize((long)N*16*CN);
-#pragma omp parallel for schedule(static)
-    for (int nn = 0; nn < N; ++nn) {
-        const int t = elem[nn];
-        const Precision inv = Sh::gated ? 1.f : 1/s1[nn];
-        const Precision* xin = Sh::gated ? X1.data() : A1.data();
-        Precision dot[TW] = {};
-        for (int k0 = 0; k0 < CN; k0 += TW) {
-            Precision v[T1::num_values*TW];
-            Precision wt[T1::num_m*TW];
-            Precision m1[TW] = {};
-            Precision adjx[num_lm*TW];
-            for (int lm = 0; lm < num_lm; ++lm)
-#pragma omp simd
-                for (int w = 0; w < TW; ++w) v[lm*TW + w] = xin[row(lm, nn, N)*CN + k0 + w]*inv;
-            for (int e = 0; e < T1::num_m; ++e)
-                std::copy_n(M1_weights.data() + ((long)t*T1::num_m + e)*CN + k0, TW, wt + e*TW);
-            tree_eval<T1, TW>(wt, v, m1);
-            tree_adjoint<T1, TW>(wt, v, M1_adj.data() + (long)nn*CN + k0, adjx);
-            for (int lm = 0; lm < num_lm; ++lm)
-#pragma omp simd
-                for (int w = 0; w < TW; ++w) {
-                    if constexpr (Sh::gated) X_adj[row(lm, nn, N)*CN + k0 + w] = adjx[lm*TW + w];
-                    else {
-                        A1_adj[row(lm, nn, N)*CN + k0 + w] = adjx[lm*TW + w]*inv;
-                        dot[w] += v[lm*TW + w]*adjx[lm*TW + w];
-                    }
-                }
-        }
-        if constexpr (not Sh::gated) {
-            Precision d = 0;
-            for (int w = 0; w < TW; ++w) d += dot[w];
-            dot1[nn] = d*inv;
-        }
-    }
+    if (t + 1 < Sh::layers) input_reverse<Sh>(t);
+    product_reverse<Sh>(t);
 
-    H1_adj.resize((long)NR*Sh::num_LM*C);
+    ly.H_adj.resize((long)NR*Sh::num_LM*C);
 #pragma omp parallel for schedule(static)
     for (int r = Sh::gated ? N : 0; r < NR; ++r)
-        for (int LM = 0; LM < Sh::num_LM; ++LM) std::fill_n(H1_adj.data() + row(LM, r, NR)*C, C, 0.f);
+        for (int LM = 0; LM < Sh::num_LM; ++LM) std::fill_n(ly.H_adj.data() + row(LM, r, NR)*C, C, 0.f);
 
     // gate
     // \bar{T}_{i,k'lm} = \sum_k w_{l,kk'} \bar{X}^{(1)}_{i,klm},  \bar{G}_{i,k00} = \bar{T}_{i,k00} \sigma(G_{i,k00}) (1 + G_{i,k00} (1 - \sigma(G_{i,k00})))
     // \bar{G}_{i,klm} = \bar{T}_{i,klm} \sigma(\gamma),  \bar{G}_{i,(lC_N+k)00} = \sigma(\gamma) (1 - \sigma(\gamma)) \sum_m G_{i,klm} \bar{T}_{i,klm},  \gamma = G_{i,(lC_N+k)00} (l > 0)
     // \bar{A}^{(1)}_{i,klm} = \bar{G}_{i,klm} / s^{(1)}_i,  d^{(1)}_i = \sum_{klm} \bar{G}_{i,klm} \tilde{A}^{(1)}_{i,klm} / s^{(1)}_i,  \bar{H}^{(1)}_{i,k'lm} = \sum_k w_{kl,k'} \bar{G}_{i,klm}
     if constexpr (Sh::gated) {
-        gate_reverse<Sh>(1, linear_2_1);
+        gate_reverse<Sh>(t);
         for (int L = 0; L <= Sh::L_max; ++L)
-            gemm(true, N*(2*L+1), C, Sh::width(L), B1_adj.data() + a_off<Sh>(L, (long)N*L*L, N), Sh::width(L),
-                 residual_1_weights, r_off<Sh>(L), H1_adj.data() + (long)NR*L*L*C, C);
+            gemm(true, N*(2*L+1), C, Sh::width(L), ly.B_adj.data() + a_off<Sh>(L, (long)N*L*L, N), Sh::width(L),
+                 ly.residual_weights, r_off<Sh>(L), ly.H_adj.data() + (long)NR*L*L*C, C);
         products();
     }
 
@@ -856,8 +799,8 @@ void MACEFoundation<Precision>::reverse_second_layer()
     // \bar{\Phi}^{(1)}_{i,k'lm\eta'} = \sum_k w_{kl,k'\eta'} \bar{A}^{(1)}_{i,klm}
     dPhi1.resize((long)N*Sh::num_lme*C);
     for (int l = 0; l < 4; ++l)
-        gemm(true, N*(2*l+1), Sh::num_e(l)*C, Sh::width(l), A1_adj.data() + a_off<Sh>(l, (long)N*l*l, N), Sh::width(l),
-             A1_weights, A1_weights_offset[l],
+        gemm(true, N*(2*l+1), Sh::num_e(l)*C, Sh::width(l),
+             ly.A_adj.data() + a_off<Sh>(l, (long)N*l*l, N), Sh::width(l), ly.A_weights, ly.A_weights_offset[l],
              dPhi1.data() + (long)N*Sh::lme_offset(l)*C, Sh::num_e(l)*C);
     products();
 
@@ -887,7 +830,7 @@ void MACEFoundation<Precision>::reverse_second_layer()
             for (int i = 0; i < ne; ++i) {
                 const Edge<Precision> q = edge_of(start[nn] + i);
                 std::copy_n(q.S, 16, Sv.data() + 16L*i);
-                tb[i] = R1.data() + ((long)q.pair*K + q.knot)*4*F;
+                tb[i] = ly.R.data() + ((long)q.pair*K + q.knot)*4*F;
                 xt[i] = q.t;
                 jr[i] = q.row;
             }
@@ -900,7 +843,7 @@ void MACEFoundation<Precision>::reverse_second_layer()
                     const long r[4] = {row(0, jr[i], NR)*C, row(1, jr[i], NR)*C, row(4, jr[i], NR)*C,
                                        row(9, jr[i], NR)*C};
                     Precision g_h[Sh::num_LM][V] = {};
-                    rev_paths<Sh>(tb[i] + c*Sh::num_paths*4*V, xt[i], Sv.data() + 16L*i, kw.data(), H1.data(), C, c*V,
+                    rev_paths<Sh>(tb[i] + c*Sh::num_paths*4*V, xt[i], Sv.data() + 16L*i, kw.data(), ly.H.data(), C, c*V,
                                   r, g_h, ga.data() + 17L*V*i);
                     for (int LM = 0; LM < Sh::num_LM; ++LM)
                         std::copy_n(g_h[LM], V, gh.data() + ((long)i*Sh::num_LM + LM)*C + c*V);
@@ -922,15 +865,15 @@ void MACEFoundation<Precision>::reverse_second_layer()
                 const Precision g3[3] = {Gd[1]*q.rinv, Gd[2]*q.rinv, Gd[0]*q.rinv};
                 const Precision ug = u[0]*g3[0] + u[1]*g3[1] + u[2]*g3[2];
                 for (int d = 0; d < 3; ++d) edge_forces[3*e + d] += -(a*u[d] + g3[d] - u[d]*ug);
-                if (not A1_splines.empty()) {
+                if (not ly.A_splines.empty()) {
                     Precision v;
                     Precision ds;
-                    cubic(A1_splines.data() + ((long)q.pair*K + q.knot)*4, 1, 0, q.t, v, ds);
-                    for (int d = 0; d < 3; ++d) edge_forces[3*e + d] += dot1[nn]*ds*inv_h*u[d];
+                    cubic(ly.A_splines.data() + ((long)q.pair*K + q.knot)*4, 1, 0, q.t, v, ds);
+                    for (int d = 0; d < 3; ++d) edge_forces[3*e + d] += ly.dot[nn]*ds*inv_h*u[d];
                 }
                 while (locks[q.row].test_and_set(std::memory_order_acquire)) {}
                 for (int LM = 0; LM < Sh::num_LM; ++LM) {
-                    Precision* dst = H1_adj.data() + row(LM, q.row, NR)*C;
+                    Precision* dst = ly.H_adj.data() + row(LM, q.row, NR)*C;
                     const Precision* src = gh.data() + ((long)i*Sh::num_LM + LM)*C;
 #pragma omp simd
                     for (int w = 0; w < C; ++w) dst[w] += src[w];
@@ -945,63 +888,25 @@ template <class Precision>
 template <class Sh>
 void MACEFoundation<Precision>::reverse_first_layer()
 {
-    constexpr int C = Sh::C;
-    constexpr int CN = Sh::CN;
     const int T = num_elements;
     const Precision rmin = Precision(r_min);
     const Precision inv_h = Precision(1/h);
     auto edge_of = [&](int e) { return edge(K, rmin, inv_h, geometry.data(), row_pair.data(), e); };
+    Layer& ly = layers[0];
 
     // H1
     // \bar{M}^{(0)}_{i,k'lm} += \sum_k w_{kl,k'} \bar{H}^{(1)}_{i,klm}
-    M0_adj.resize((long)N*Sh::num_LM*CN);
-    for (int L = 0; L <= Sh::L_max; ++L)
-        gemm(true, N*(2*L+1), CN, C, H1_adj.data() + (long)NR*L*L*C, C, H1_weights, (long)L*CN*C,
-             M0_adj.data() + (long)N*L*L*CN, CN);
-    products();
+    input_reverse<Sh>(0);
 
     // M0
     // \bar{\tilde{A}}^{(0)}_{i,klm} = \sum_{l'm'} \bar{M}^{(0)}_{i,kl'm'} \partial M^{(0)}_{i,kl'm'} / \partial \tilde{A}^{(0)}_{i,klm},  \bar{X}^{(0)} for \bar{\tilde{A}}^{(0)} if gated
     // \bar{A}^{(0)}_{i,klm} = \bar{\tilde{A}}^{(0)}_{i,klm} / s^{(0)}_i,  d^{(0)}_i = \sum_{klm} \bar{\tilde{A}}^{(0)}_{i,klm} \tilde{A}^{(0)}_{i,klm} / s^{(0)}_i
-    const long ar = gated ? num_lm + 3 : num_lm;
-    A0_adj.resize((long)N*ar*CN);
-    dot0.resize(N);
-#pragma omp parallel for schedule(static)
-    for (int nn = 0; nn < N; ++nn) {
-        const Precision inv = Sh::gated ? 1.f : 1/s0[nn];
-        const Precision* xin = Sh::gated ? X0.data() : A0.data();
-        Precision dot = 0;
-        for (int k0 = 0; k0 < CN; k0 += TW) {
-            Precision v[Sh::num_values*TW];
-            Precision wt[Sh::num_m*TW];
-            Precision g[Sh::num_LM*TW];
-            Precision adjx[num_lm*TW];
-            Precision out[Sh::num_LM*TW] = {};
-            for (int lm = 0; lm < num_lm; ++lm)
-                for (int w = 0; w < TW; ++w) v[lm*TW + w] = xin[row(lm, nn, N)*CN + k0 + w]*inv;
-            for (int e = 0; e < Sh::num_m; ++e)
-                for (int w = 0; w < TW; ++w) wt[e*TW + w] = M0_weights[((long)elem[nn]*Sh::num_m + e)*CN + k0 + w];
-            for (int LM = 0; LM < Sh::num_LM; ++LM)
-                for (int w = 0; w < TW; ++w) g[LM*TW + w] = M0_adj[row(LM, nn, N)*CN + k0 + w];
-            for (int w = 0; w < TW; ++w) g[w] += M0s_adj[(long)nn*CN + k0 + w];
-            tree_eval<Sh, TW>(wt, v, out);
-            tree_adjoint<Sh, TW>(wt, v, g, adjx);
-            for (int lm = 0; lm < num_lm; ++lm)
-                for (int w = 0; w < TW; ++w) {
-                    if constexpr (Sh::gated) X_adj[row(lm, nn, N)*CN + k0 + w] = adjx[lm*TW + w];
-                    else {
-                        A0_adj[row(lm, nn, N)*CN + k0 + w] = adjx[lm*TW + w]*inv;
-                        dot += v[lm*TW + w]*adjx[lm*TW + w];
-                    }
-                }
-        }
-        if constexpr (not Sh::gated) dot0[nn] = dot*inv;
-    }
+    product_reverse<Sh>(0);
 
     // gate
-    // \bar{T}_{i,k'lm} = \sum_k w_{l,kk'} \bar{X}^{(0)}_{i,klm},  \bar{G} as in reverse_second_layer
+    // \bar{T}_{i,k'lm} = \sum_k w_{l,kk'} \bar{X}^{(0)}_{i,klm},  \bar{G} as in reverse_layer
     // \bar{A}^{(0)}_{i,klm} = \bar{G}_{i,klm} / s^{(0)}_i,  d^{(0)}_i = \sum_{klm} \bar{G}_{i,klm} \tilde{A}^{(0)}_{i,klm} / s^{(0)}_i
-    if constexpr (Sh::gated) gate_reverse<Sh>(0, linear_2_0);
+    if constexpr (Sh::gated) gate_reverse<Sh>(0);
 
     // A0 scaling
     // \mathbf{F}_{ij} += \partial_r \rho^{(0)}_{a_ia_j}(r_{ij}) \hat{\mathbf{r}}_{ij} d^{(0)}_i
@@ -1012,8 +917,8 @@ void MACEFoundation<Precision>::reverse_first_layer()
     for (int l = 0; l < 4; ++l)
         for (const auto& [b, e, t] : segments) {
             const long r0 = (long)N*l*l + (long)b*(2*l+1);
-            gemm(true, (e - b)*(2*l+1), K0, Sh::width(l), A0_adj.data() + a_off<Sh>(l, r0, N), Sh::width(l), Q,
-                 q_off<Sh>(K0, t, l), Phi0_adj.data() + r0*K0, K0);
+            gemm(true, (e - b)*(2*l+1), K0, Sh::width(l), ly.A_adj.data() + a_off<Sh>(l, r0, N), Sh::width(l), Q,
+                 q_off<Sh>(K0, agnostic_Q ? 0 : t, l), Phi0_adj.data() + r0*K0, K0);
         }
     products();
 #pragma omp parallel
@@ -1049,7 +954,9 @@ void MACEFoundation<Precision>::reverse_first_layer()
                 switch (NB) {
                     case 32: build_T<32>(adj.data(), Tt.data()); break;
                     case 64: build_T<64>(adj.data(), Tt.data()); break;
-                    default: build_T<96>(adj.data(), Tt.data());
+                    case 96: build_T<96>(adj.data(), Tt.data()); break;
+                    case 128: build_T<128>(adj.data(), Tt.data()); break;
+                    default: build_T<160>(adj.data(), Tt.data());
                     break;
                 }
                 for (int f = 0; f < NB; ++f) {
@@ -1084,11 +991,11 @@ void MACEFoundation<Precision>::reverse_first_layer()
                     edge_forces[3*e] -= dr*q.y + q.rinv*Gd[1];
                     edge_forces[3*e+1] -= dr*q.z + q.rinv*Gd[2];
                     edge_forces[3*e+2] -= dr*q.x + q.rinv*Gd[0];
-                    if (not A0_splines.empty()) {
+                    if (not ly.A_splines.empty()) {
                         Precision v;
                         Precision ds;
-                        cubic(A0_splines.data() + ((long)q.pair*K + q.knot)*4, 1, 0, q.t, v, ds);
-                        const Precision sf = dot0[nn]*ds*inv_h;
+                        cubic(ly.A_splines.data() + ((long)q.pair*K + q.knot)*4, 1, 0, q.t, v, ds);
+                        const Precision sf = ly.dot[nn]*ds*inv_h;
                         edge_forces[3*e] += sf*q.y;
                         edge_forces[3*e+1] += sf*q.z;
                         edge_forces[3*e+2] += sf*q.x;
@@ -1104,31 +1011,33 @@ template <class Sh, class Rows>
 void MACEFoundation<Precision>::gate_inputs(int layer, int nn, int k0, Precision inv, Rows a, Rows b)
 {
     constexpr int CN = Sh::CN;
-    const Precision* A = layer ? A1.data() : A0.data();
+    const Layer& ly = layers[layer];
+    const Precision* A = ly.A.data();
     for (int r = 0; r < num_lm + 3; ++r)
 #pragma omp simd
         for (int w = 0; w < V; ++w) b[r][w] = a[r][w] = A[a_index<Sh>(r, nn, N) + k0 + w]*inv;
     for (int q = 0; q < 4; ++q) {
-        const Precision* B = layer ? B1.data() + ((long)nn*4 + q)*CN : residual_0.data() + ((long)elem[nn]*4 + q)*CN;
+        const Precision* B = layer ? ly.B.data() + ((long)nn*4 + q)*CN : residual_0.data() + ((long)elem[nn]*4 + q)*CN;
 #pragma omp simd
         for (int w = 0; w < V; ++w) b[q == 0 ? 0 : 15 + q][w] += B[k0 + w];
     }
     if (layer)
         for (int lm = 1; lm < Sh::num_LM; ++lm)
 #pragma omp simd
-            for (int w = 0; w < V; ++w) b[lm][w] += B1[(long)N*4*CN + (row(lm, nn, N) - N)*CN + k0 + w];
+            for (int w = 0; w < V; ++w) b[lm][w] += ly.B[(long)N*4*CN + (row(lm, nn, N) - N)*CN + k0 + w];
 }
 
 template <class Precision>
 template <class Sh>
-void MACEFoundation<Precision>::gate(int layer, const Weight& L2, Floats& X)
+void MACEFoundation<Precision>::gate(const int layer)
 {
     constexpr int CN = Sh::CN;
+    Layer& ly = layers[layer];
     Tg.resize((long)N*16*CN);
-    X.resize((long)N*16*CN);
+    ly.X.resize((long)N*16*CN);
 #pragma omp parallel for schedule(static)
     for (int nn = 0; nn < N; ++nn) {
-        const Precision inv = 1/(layer ? s1[nn] : s0[nn]);
+        const Precision inv = 1/ly.s[nn];
         for (int k0 = 0; k0 < CN; k0 += V) {
             Precision a[num_lm + 3][V];
             Precision b[num_lm + 3][V];
@@ -1146,27 +1055,28 @@ void MACEFoundation<Precision>::gate(int layer, const Weight& L2, Floats& X)
         }
     }
     for (int l = 0; l < 4; ++l)
-        gemm(false, N*(2*l+1), CN, CN, Tg.data() + (long)N*l*l*CN, CN, L2, (long)l*CN*CN,
-             X.data() + (long)N*l*l*CN, CN);
+        gemm(false, N*(2*l+1), CN, CN, Tg.data() + (long)N*l*l*CN, CN, ly.linear_2, (long)l*CN*CN,
+             ly.X.data() + (long)N*l*l*CN, CN);
     products();
 }
 
 template <class Precision>
 template <class Sh>
-void MACEFoundation<Precision>::gate_reverse(int layer, const Weight& L2)
+void MACEFoundation<Precision>::gate_reverse(const int layer)
 {
     constexpr int CN = Sh::CN;
+    Layer& ly = layers[layer];
     T_adj.resize((long)N*16*CN);
     for (int l = 0; l < 4; ++l)
-        gemm(true, N*(2*l+1), CN, CN, X_adj.data() + (long)N*l*l*CN, CN, L2, (long)l*CN*CN,
+        gemm(true, N*(2*l+1), CN, CN, X_adj.data() + (long)N*l*l*CN, CN, ly.linear_2, (long)l*CN*CN,
              T_adj.data() + (long)N*l*l*CN, CN);
     products();
-    Floats& A_adj = layer ? A1_adj : A0_adj;
+    Floats& A_adj = ly.A_adj;
     A_adj.resize((long)N*(num_lm + 3)*CN);
-    if (layer) B1_adj.resize((long)N*(4 + num_LM - 1)*CN);
+    if (layer) ly.B_adj.resize((long)N*(4 + num_LM - 1)*CN);
 #pragma omp parallel for schedule(static)
     for (int nn = 0; nn < N; ++nn) {
-        const Precision inv = 1/(layer ? s1[nn] : s0[nn]);
+        const Precision inv = 1/ly.s[nn];
         Precision dot[V] = {};
         for (int k0 = 0; k0 < CN; k0 += V) {
             Precision a[num_lm + 3][V];
@@ -1201,14 +1111,282 @@ void MACEFoundation<Precision>::gate_reverse(int layer, const Weight& L2)
                 }
             if (layer) {
                 for (int q = 0; q < 4; ++q)
-                    std::copy_n(ba[q == 0 ? 0 : 15 + q], V, B1_adj.data() + ((long)nn*4 + q)*CN + k0);
+                    std::copy_n(ba[q == 0 ? 0 : 15 + q], V, ly.B_adj.data() + ((long)nn*4 + q)*CN + k0);
                 for (int lm = 1; lm < Sh::num_LM; ++lm)
-                    std::copy_n(ba[lm], V, B1_adj.data() + (long)N*4*CN + (row(lm, nn, N) - N)*CN + k0);
+                    std::copy_n(ba[lm], V, ly.B_adj.data() + (long)N*4*CN + (row(lm, nn, N) - N)*CN + k0);
             }
         }
         Precision d = 0;
         for (int w = 0; w < V; ++w) d += dot[w];
-        (layer ? dot1 : dot0)[nn] = d*inv;
+        ly.dot[nn] = d*inv;
+    }
+}
+
+template <class Precision>
+template <class Sh>
+void MACEFoundation<Precision>::product(const int t)
+{
+    constexpr int CN = Sh::CN;
+    using T1 = typename Sh::Last;
+    Layer& ly = layers[t];
+    if (t + 1 == Sh::layers) {
+        ly.M.resize((long)N*CN);
+#pragma omp parallel for schedule(static)
+        for (int nn = 0; nn < N; ++nn) {
+            const int a = elem[nn];
+            const Precision inv = Sh::gated ? 1.f : 1/ly.s[nn];
+            const Precision* xin = Sh::gated ? ly.X.data() : ly.A.data();
+            for (int k0 = 0; k0 < CN; k0 += TW) {
+                Precision v[T1::num_values*TW];
+                Precision wt[T1::num_m*TW];
+                Precision m1[TW] = {};
+                for (int lm = 0; lm < num_lm; ++lm)
+#pragma omp simd
+                    for (int w = 0; w < TW; ++w) v[lm*TW + w] = xin[row(lm, nn, N)*CN + k0 + w]*inv;
+                for (int e = 0; e < T1::num_m; ++e)
+                    std::copy_n(ly.M_weights.data() + ((long)a*T1::num_m + e)*CN + k0, TW, wt + e*TW);
+                tree_eval<T1, TW>(wt, v, m1);
+                std::copy_n(m1, TW, ly.M.data() + (long)nn*CN + k0);
+            }
+        }
+        return;
+    }
+    ly.M.resize((long)N*Sh::num_LM*CN);
+#pragma omp parallel for schedule(static)
+    for (int nn = 0; nn < N; ++nn) {
+        const Precision inv = Sh::gated ? 1.f : 1/ly.s[nn];
+        const Precision* xin = Sh::gated ? ly.X.data() : ly.A.data();
+        for (int k0 = 0; k0 < CN; k0 += V) {
+            Precision v[Sh::num_values*V];
+            Precision wt[Sh::num_m*V];
+            Precision out[Sh::num_LM*V] = {};
+            for (int lm = 0; lm < num_lm; ++lm)
+                for (int w = 0; w < V; ++w) v[lm*V + w] = xin[row(lm, nn, N)*CN + k0 + w]*inv;
+            for (int e = 0; e < Sh::num_m; ++e)
+                for (int w = 0; w < V; ++w) wt[e*V + w] = ly.M_weights[((long)elem[nn]*Sh::num_m + e)*CN + k0 + w];
+            tree_eval<Sh, V>(wt, v, out);
+            for (int LM = 0; LM < Sh::num_LM; ++LM)
+                for (int w = 0; w < V; ++w) ly.M[row(LM, nn, N)*CN + k0 + w] = out[LM*V + w];
+        }
+    }
+}
+
+template <class Precision>
+template <class Sh>
+void MACEFoundation<Precision>::product_reverse(const int t)
+{
+    constexpr int CN = Sh::CN;
+    using T1 = typename Sh::Last;
+    Layer& ly = layers[t];
+    const long ar = gated ? num_lm + 3 : num_lm;
+    ly.A_adj.resize((long)N*ar*CN);
+    ly.dot.resize(N);
+    if constexpr (Sh::gated) X_adj.resize((long)N*16*CN);
+    if (t + 1 == Sh::layers) {
+#pragma omp parallel for schedule(static)
+        for (int nn = 0; nn < N; ++nn) {
+            const int a = elem[nn];
+            const Precision inv = Sh::gated ? 1.f : 1/ly.s[nn];
+            const Precision* xin = Sh::gated ? ly.X.data() : ly.A.data();
+            Precision dot[TW] = {};
+            for (int k0 = 0; k0 < CN; k0 += TW) {
+                Precision v[T1::num_values*TW];
+                Precision wt[T1::num_m*TW];
+                Precision m1[TW] = {};
+                Precision adjx[num_lm*TW];
+                for (int lm = 0; lm < num_lm; ++lm)
+#pragma omp simd
+                    for (int w = 0; w < TW; ++w) v[lm*TW + w] = xin[row(lm, nn, N)*CN + k0 + w]*inv;
+                for (int e = 0; e < T1::num_m; ++e)
+                    std::copy_n(ly.M_weights.data() + ((long)a*T1::num_m + e)*CN + k0, TW, wt + e*TW);
+                tree_eval<T1, TW>(wt, v, m1);
+                tree_adjoint<T1, TW>(wt, v, ly.Ms_adj.data() + (long)nn*CN + k0, adjx);
+                for (int lm = 0; lm < num_lm; ++lm)
+#pragma omp simd
+                    for (int w = 0; w < TW; ++w) {
+                        if constexpr (Sh::gated) X_adj[row(lm, nn, N)*CN + k0 + w] = adjx[lm*TW + w];
+                        else {
+                            ly.A_adj[row(lm, nn, N)*CN + k0 + w] = adjx[lm*TW + w]*inv;
+                            dot[w] += v[lm*TW + w]*adjx[lm*TW + w];
+                        }
+                    }
+            }
+            if constexpr (not Sh::gated) {
+                Precision d = 0;
+                for (int w = 0; w < TW; ++w) d += dot[w];
+                ly.dot[nn] = d*inv;
+            }
+        }
+        return;
+    }
+#pragma omp parallel for schedule(static)
+    for (int nn = 0; nn < N; ++nn) {
+        const Precision inv = Sh::gated ? 1.f : 1/ly.s[nn];
+        const Precision* xin = Sh::gated ? ly.X.data() : ly.A.data();
+        Precision dot = 0;
+        for (int k0 = 0; k0 < CN; k0 += TW) {
+            Precision v[Sh::num_values*TW];
+            Precision wt[Sh::num_m*TW];
+            Precision g[Sh::num_LM*TW];
+            Precision adjx[num_lm*TW];
+            Precision out[Sh::num_LM*TW] = {};
+            for (int lm = 0; lm < num_lm; ++lm)
+                for (int w = 0; w < TW; ++w) v[lm*TW + w] = xin[row(lm, nn, N)*CN + k0 + w]*inv;
+            for (int e = 0; e < Sh::num_m; ++e)
+                for (int w = 0; w < TW; ++w) wt[e*TW + w] = ly.M_weights[((long)elem[nn]*Sh::num_m + e)*CN + k0 + w];
+            for (int LM = 0; LM < Sh::num_LM; ++LM)
+                for (int w = 0; w < TW; ++w) g[LM*TW + w] = ly.M_adj[row(LM, nn, N)*CN + k0 + w];
+            for (int w = 0; w < TW; ++w) g[w] += ly.Ms_adj[(long)nn*CN + k0 + w];
+            tree_eval<Sh, TW>(wt, v, out);
+            tree_adjoint<Sh, TW>(wt, v, g, adjx);
+            for (int lm = 0; lm < num_lm; ++lm)
+                for (int w = 0; w < TW; ++w) {
+                    if constexpr (Sh::gated) X_adj[row(lm, nn, N)*CN + k0 + w] = adjx[lm*TW + w];
+                    else {
+                        ly.A_adj[row(lm, nn, N)*CN + k0 + w] = adjx[lm*TW + w]*inv;
+                        dot += v[lm*TW + w]*adjx[lm*TW + w];
+                    }
+                }
+        }
+        if constexpr (not Sh::gated) ly.dot[nn] = dot*inv;
+    }
+}
+
+template <class Precision>
+template <class Sh>
+void MACEFoundation<Precision>::next_input(const int t)
+{
+    constexpr int C = Sh::C;
+    constexpr int CN = Sh::CN;
+    Layer& ly = layers[t + 1];
+    ly.H.resize((long)NR*Sh::num_LM*C);
+    for (int L = 0; L <= Sh::L_max; ++L)
+        gemm(false, N*(2*L+1), C, CN, layers[t].M.data() + (long)N*L*L*CN, CN, ly.H_weights, (long)L*CN*C,
+             ly.H.data() + (long)NR*L*L*C, C);
+    products();
+    if (t > 0) {
+        for (int L = 0; L <= Sh::L_max; ++L)
+            gemm(false, N*(2*L+1), C, CN, layers[0].M.data() + (long)N*L*L*CN, CN, ly.H_weights_for_M0, (long)L*CN*C,
+                 ly.H.data() + (long)NR*L*L*C, C, true);
+        products();
+    }
+    if (not ly.H_bias.empty())
+        for (int nn = 0; nn < N; ++nn)
+            for (int k = 0; k < C; ++k) ly.H[(long)nn*C + k] += ly.H_bias[(long)elem[nn]*C + k];
+}
+
+template <class Precision>
+template <class Sh>
+void MACEFoundation<Precision>::input_reverse(const int t)
+{
+    constexpr int C = Sh::C;
+    constexpr int CN = Sh::CN;
+    Layer& ly = layers[t];
+    ly.M_adj.resize((long)N*Sh::num_LM*CN);
+    for (int L = 0; L <= Sh::L_max; ++L)
+        gemm(true, N*(2*L+1), CN, C, layers[t + 1].H_adj.data() + (long)NR*L*L*C, C, layers[t + 1].H_weights,
+             (long)L*CN*C, ly.M_adj.data() + (long)N*L*L*CN, CN);
+    products();
+    for (int u = 2; t == 0 and u < Sh::layers; ++u) {
+        for (int L = 0; L <= Sh::L_max; ++L)
+            gemm(true, N*(2*L+1), CN, C, layers[u].H_adj.data() + (long)NR*L*L*C, C, layers[u].H_weights_for_M0,
+                 (long)L*CN*C, ly.M_adj.data() + (long)N*L*L*CN, CN, true);
+        products();
+    }
+}
+
+template <class Precision>
+void MACEFoundation<Precision>::build_Q(const std::vector<double>& H0)
+{
+    const int T = num_elements;
+    const int C0 = num_channels_0;
+    const int nb = first_nb;
+    const int TA = agnostic_Q ? 1 : T;
+    const int* width = first_width;
+    const int widths = width[0] + width[1] + width[2] + width[3];
+    std::vector<Precision> q((long)TA*widths*K0, 0.f);
+#pragma omp parallel for collapse(2) schedule(dynamic, 1)
+    for (int a = 0; a < TA; ++a)
+        for (int b = 0; b < T; ++b) {
+            const double* A0w = first_A0w.data() + (long)a*C0*widths;
+            std::vector<double> map((long)widths*nb, 0.0);
+            for (int l = 0, o = 0; l < 4; o += width[l++])
+                for (int kp = 0; kp < C0; ++kp) {
+                    const double* u = &first_U[((long)l*C0 + kp)*nb];
+                    for (int k = 0; k < width[l]; ++k) {
+                        const double c = A0w[(long)C0*o + (long)kp*width[l] + k]*H0[(long)b*C0 + kp];
+                        for (int n = 0; n < nb; ++n) map[((long)o + k)*nb + n] += c*u[n];
+                    }
+                }
+            for (int l = 0, o = 0; l < 4; o += width[l++])
+                for (int n = 0; n < nb; ++n)
+                    for (int k = 0; k < width[l]; ++k)
+                        q[((long)a*widths + o)*K0 + ((long)b*NB + n)*width[l] + k] =
+                            Precision(map[((long)o + k)*nb + n]);
+        }
+    std::vector<std::array<long, 3>> blocks;
+    for (long a = 0, o = 0; a < TA; ++a)
+        for (int l = 0; l < 4; o += (long)K0*width[l++]) blocks.push_back({o, K0, width[l]});
+    set_weight(Q, q, blocks);
+}
+
+template <class Precision>
+void MACEFoundation<Precision>::set_constant(const std::string& key, const std::vector<double>& v)
+{
+    const int T = num_elements;
+    const int CN = num_channels_node;
+    const std::vector<Precision> p(v.begin(), v.end());
+    if (key == "H0_weights") build_Q(v);
+    else if (key == "residual_0") residual_0 = p;
+    else if (key == "H1_bias") layers[1].H_bias = p;
+    else if (key == "H2_input_bias") layers[2].H_bias = p;
+    else if (key == "atomic_energies") atomic_energies = v;
+    else if (key == "H" + std::to_string(num_layers) + "_bias")
+        for (int t = 0; t < T; ++t)
+            for (int hh = 0; hh < 16; ++hh) {
+                double s = 0;
+                for (int kp = 0; kp < CN; ++kp) s += v[(long)t*CN + kp]*readout_2_weights_1[hh*CN + kp];
+                z_bias[t*16 + hh] = Precision(s);
+            }
+}
+
+template <class Precision>
+void MACEFoundation<Precision>::set_charge_spin(const double q, const double s)
+{
+    if (features.empty()) {
+        if (q != 0 or s != 1) throw std::runtime_error("the model has no total charge and spin embedding");
+        return;
+    }
+    std::vector<double> x;
+    for (const auto& f : features) {
+        const double v = f.name == "total_charge" ? q : s;
+        const std::string what = f.name == "total_charge" ? "total charge" : "spin multiplicity";
+        if (v != std::round(v)) throw std::runtime_error("the " + what + " must be a whole number");
+        const long i = std::lround(v) + f.offset;
+        if (i < 0 or i >= f.rows)
+            throw std::runtime_error("the model supports a " + what + " from " + std::to_string(-f.offset)
+                                     + " to " + std::to_string(f.rows - 1 - f.offset)
+                                     + ", not " + std::to_string(std::lround(v)));
+        const long cols = long(f.table.size())/f.rows;
+        x.insert(x.end(), f.table.begin() + i*cols, f.table.begin() + (i + 1)*cols);
+    }
+    const long X = long(x.size());
+    const long D = long(projection.size())/X;
+    std::vector<double> g(D);
+    for (long d = 0; d < D; ++d) {
+        double z = 0;
+        for (long j = 0; j < X; ++j) z += projection[d*X + j]*x[j];
+        g[d] = z/(1 + std::exp(-z));
+    }
+    for (const auto& c : constants) {
+        const long rows = long(c.map.size())/D;
+        std::vector<double> v = c.base;
+        for (long r = 0; r < rows; ++r) {
+            double z = 0;
+            for (long d = 0; d < D; ++d) z += c.map[r*D + d]*g[d];
+            for (long e = r; e < long(v.size()); e += rows) v[e] += z;
+        }
+        set_constant(c.key, v);
     }
 }
 
@@ -1232,14 +1410,20 @@ void MACEFoundation<Precision>::load(const std::string& filename, const std::str
     r_cut = js.at("r_cut");
     atomic_numbers = js.at("atomic_numbers").get<std::vector<int>>();
     num_channels_node = js.contains("num_channels_node") ? js.at("num_channels_node").get<int>() : num_channels;
+    num_channels_0 = js.value("num_channels_0", num_channels);
+    num_layers = js.value("num_layers", 2);
     ordered = js.contains("ordered_pairs") and js.at("ordered_pairs").get<bool>();
     const int C = num_channels;
     const int CN = num_channels_node;
+    const int C0 = num_channels_0;
     int num_paths = 0;
     int num_e[4] = {};
     int width[4] = {};
     if (js.at("l_max") != 3 or not with_preset(C, L_max, CN, [&](auto s) {
                 using Sh = decltype(s);
+                if (Sh::layers != num_layers)
+                    throw std::runtime_error(prefix + "the model has " + std::to_string(num_layers)
+                                             + " layers, but its preset has " + std::to_string(Sh::layers));
                 {
                     const auto l = js.at("Phi1_l").get<std::vector<int>>();
                     const auto spec = js.at("Phi1_spec").get<std::vector<std::array<int, 3>>>();
@@ -1266,7 +1450,10 @@ void MACEFoundation<Precision>::load(const std::string& filename, const std::str
                             same = m[e] == std::array<int, 3>{T::m[e].o, T::m[e].q, T::m[e].n};
                         return same;
                     };
-                    if (not same or not contraction("0", Sh{}) or not contraction("1", Tables<0>{}))
+                    same = same and contraction("0", Sh{})
+                           and contraction(std::to_string(num_layers - 1), typename Sh::Last{});
+                    for (int t = 1; t + 1 < num_layers; ++t) same = same and contraction(std::to_string(t), Sh{});
+                    if (not same)
                         throw std::runtime_error(prefix + "the model's tensor products differ "
                                                           "from those of its preset");
                 }
@@ -1284,73 +1471,109 @@ void MACEFoundation<Precision>::load(const std::string& filename, const std::str
     const int T = num_elements;
     const int P = ordered ? T*T : T*(T + 1)/2;
     NB = (js.at("first_layer_basis_size").get<int>() + 31)/32*32;
-    if (NB > 96)
-        throw std::runtime_error(prefix + "first-layer bases of more than 96 functions are not supported, "
+    if (NB > 160)
+        throw std::runtime_error(prefix + "first-layer bases of more than 160 functions are not supported, "
                                           "and the extractor could not compress this one within the spline error");
     K0 = T*NB;
-    K = int(js.at("radial_spline_values_0")[0][0].size()) - 1;
+    K = int(js.at("first_layer_values")[0][0].size()) - 1;
     r_min = js.at("radial_spline_r_min");
     h = (r_cut - r_min)/K;
+    layers.assign(num_layers, Layer());
+    auto rows_of = [&](const std::string& key, int p) {
+        Matrix m;
+        for (const auto& f : js.at(key)[p]) for (const auto& v : f) m.push_back(v.template get<double>());
+        return m;
+    };
+    auto flatten = [](const json& j) {
+        std::vector<double> v;
+        for (const auto& r : j)
+            if (r.is_array()) for (const auto& x : r) v.push_back(x.get<double>());
+            else v.push_back(r.get<double>());
+        return v;
+    };
 
-    {
-        std::vector<Precision> table((long)P*K*4*num_paths*C);
-        const auto& values = js.at("radial_spline_values_1");
-        const auto& derivs = js.at("radial_spline_derivs_1");
-        for (int p = 0; p < P; ++p)
-            for (int f = 0; f < num_paths*C; ++f)
-                spline(values[p][f].get<std::vector<double>>(), derivs[p][f].get<std::vector<double>>(), h,
-                       num_paths*C, f,
-                                table.data() + (long)p*K*4*num_paths*C);
-        const long B = (long)P*K;
+    for (int t = 1; t < num_layers; ++t) {
+        Layer& ly = layers[t];
+        const std::string n = std::to_string(t);
         const long F = (long)num_paths*C;
-        R1.resize(table.size());
+        std::vector<Precision> table((long)P*K*4*F);
+        if (js.contains("radial_spline_values_" + n)) {
+            const auto& values = js.at("radial_spline_values_" + n);
+            const auto& derivs = js.at("radial_spline_derivs_" + n);
+            for (int p = 0; p < P; ++p)
+                for (int f = 0; f < F; ++f)
+                    spline(values[p][f].get<std::vector<double>>(), derivs[p][f].get<std::vector<double>>(), h, F, f,
+                           table.data() + (long)p*K*4*F);
+        } else {
+            const auto W = js.at("radial_hidden_weights_" + n).get<std::vector<double>>();
+            const long nh = long(W.size())/F;
+            const int S = K + 1;
+            for (int p = 0; p < P; ++p) {
+                const Matrix hv = rows_of("radial_hidden_values_" + n, p);
+                const Matrix hd = rows_of("radial_hidden_derivs_" + n, p);
+#pragma omp parallel for schedule(static)
+                for (long f = 0; f < F; ++f) {
+                    std::vector<double> v(S, 0.0);
+                    std::vector<double> d(S, 0.0);
+                    for (long q = 0; q < nh; ++q)
+                        for (int c = 0; c < S; ++c) {
+                            v[c] += W[f*nh + q]*hv[q*S + c];
+                            d[c] += W[f*nh + q]*hd[q*S + c];
+                        }
+                    spline(v, d, h, F, f, table.data() + (long)p*K*4*F);
+                }
+            }
+        }
+        const long B = (long)P*K;
+        ly.R.resize(table.size());
 #pragma omp parallel for schedule(static)
         for (long b = 0; b < B; ++b)
             for (int k = 0; k < 4; ++k)
                 for (long f = 0; f < F; ++f) {
                     const long w = f%C;
-                    R1[b*4*F + ((w/V*num_paths + f/C)*4 + k)*V + w%V] = table[b*4*F + k*F + f];
+                    ly.R[b*4*F + ((w/V*num_paths + f/C)*4 + k)*V + w%V] = table[b*4*F + k*F + f];
                 }
 
         std::vector<Precision> w1;
         std::vector<std::array<long, 3>> blocks;
-        A1_weights_offset.clear();
         for (int L = 0; L < 4; ++L) {
-            A1_weights_offset.push_back(long(w1.size()));
+            ly.A_weights_offset.push_back(long(w1.size()));
             blocks.push_back({long(w1.size()), long(num_e[L])*C, width[L]});
-            const auto w = js.at("A1_weights")[L].get<std::vector<double>>();
-            if (long(w.size()) != long(num_e[L])*C*width[L]) throw std::runtime_error(prefix + "unexpected A1 weights");
+            const auto w = js.at("A" + n + "_weights")[L].get<std::vector<double>>();
+            if (long(w.size()) != long(num_e[L])*C*width[L])
+                throw std::runtime_error(prefix + "unexpected A" + n + " weights");
             for (double v : w) w1.push_back(Precision(v));
         }
-        set_weight(A1_weights, w1, blocks);
+        set_weight(ly.A_weights, w1, blocks);
     }
 
+    bool compressed;
     {
         const int S = K + 1;
         const int nb = js.at("first_layer_basis_size");
         const int widths = width[0] + width[1] + width[2] + width[3];
-        const auto H0 = js.at("H0_weights").get<Matrix>();
-        const auto U = js.at("first_layer_weights").get<Matrix>();
+        first_U = js.at("first_layer_weights").get<Matrix>();
         const auto A0w = js.at("A0_weights").get<std::vector<std::vector<Matrix>>>();
-        const int N = int(U.size())/(4*C);
-        auto table = [&](const char* key, int p) {
-            Matrix m;
-            for (const auto& f : js.at(key)[p]) for (const auto& v : f) m.push_back(v.template get<double>());
-            return m;
-        };
+        const int N = int(first_U.size())/(4*C0);
+        compressed = nb < N;
+        agnostic_Q = A0w.size() == 1 and not compressed;
+        first_nb = nb;
+        std::copy_n(width, 4, first_width);
+        first_A0w.clear();
+        for (const auto& a : A0w) for (const auto& l : a) first_A0w.insert(first_A0w.end(), l.begin(), l.end());
         basis.assign((long)T*T*K*4*NB, 0.f);
-        std::vector<Precision> q((long)T*widths*K0, 0.f);
+        std::vector<Precision> q;
+        if (compressed) q.assign((long)T*widths*K0, 0.f);
         for (int a = 0; a < T; ++a)
             for (int b = 0; b < T; ++b) {
                 const int p = ordered ? a*T + b : std::min(a, b)*(2*T - std::min(a, b) - 1)/2 + std::max(a, b);
-                Matrix V = table("first_layer_values", p);
-                Matrix D = table("first_layer_derivs", p);
-                Matrix map((long)widths*nb, 0.0);
-                if (nb < N) {
+                Matrix V = rows_of("first_layer_values", p);
+                Matrix D = rows_of("first_layer_derivs", p);
+                if (compressed) {
                     const Matrix B = js.at("first_layer_basis")[a*T + b].get<Matrix>();
                     const Matrix V0 = V;
                     const Matrix D0 = D;
-                    map = js.at("first_layer_map")[a*T + b].get<Matrix>();
+                    const Matrix map = js.at("first_layer_map")[a*T + b].get<Matrix>();
                     for (int r = 0; r < nb; ++r)
                         for (int c = 0; c < S; ++c) {
                             double v = 0;
@@ -1362,29 +1585,23 @@ void MACEFoundation<Precision>::load(const std::string& filename, const std::str
                             V[(long)r*S + c] = v;
                             D[(long)r*S + c] = d;
                         }
-                } else
                     for (int l = 0, o = 0; l < 4; o += width[l++])
-                        for (int kp = 0; kp < C; ++kp) {
-                            const double* u = &U[((long)l*C + kp)*N];
-                            for (int k = 0; k < width[l]; ++k) {
-                                const double c = A0w[a][l][(long)kp*width[l] + k]*H0[b*C + kp];
-                                for (int n = 0; n < N; ++n) map[((long)o + k)*nb + n] += c*u[n];
-                            }
-                        }
+                        for (int n = 0; n < nb; ++n)
+                            for (int k = 0; k < width[l]; ++k)
+                                q[((long)a*widths + o)*K0 + ((long)b*NB + n)*width[l] + k] =
+                                    Precision(map[((long)o + k)*nb + n]);
+                }
                 Precision* tab = basis.data() + (long)(a*T + b)*K*4*NB;
                 for (int n = 0; n < nb; ++n)
                     spline(Matrix(V.begin() + n*S, V.begin() + (n + 1)*S),
                            Matrix(D.begin() + n*S, D.begin() + (n + 1)*S), h, NB, n, tab);
-                for (int l = 0, o = 0; l < 4; o += width[l++])
-                    for (int n = 0; n < nb; ++n)
-                        for (int k = 0; k < width[l]; ++k)
-                            q[((long)a*widths + o)*K0 + ((long)b*NB + n)*width[l] + k] =
-                                Precision(map[((long)o + k)*nb + n]);
             }
-        std::vector<std::array<long, 3>> blocks;
-        for (long a = 0, o = 0; a < T; ++a)
-            for (int l = 0; l < 4; o += (long)K0*width[l++]) blocks.push_back({o, K0, width[l]});
-        set_weight(Q, q, blocks);
+        if (compressed) {
+            std::vector<std::array<long, 3>> blocks;
+            for (long a = 0, o = 0; a < T; ++a)
+                for (int l = 0; l < 4; o += (long)K0*width[l++]) blocks.push_back({o, K0, width[l]});
+            set_weight(Q, q, blocks);
+        }
     }
 
     auto scale = [&](const std::string& key, std::vector<Precision>& buf) {
@@ -1397,81 +1614,89 @@ void MACEFoundation<Precision>::load(const std::string& filename, const std::str
         for (int p = 0; p < P; ++p) spline(v[p], d[p], h, 1, 0, table.data() + (long)p*K*4);
         buf = table;
     };
-    scale("A0", A0_splines);
-    scale("A1", A1_splines);
-
     auto contraction = [&](const std::string& l, std::vector<Precision>& buf) {
         std::vector<Precision> w;
         for (const auto& a : js.at("M" + l + "_weights"))
             for (const auto& e : a) for (const auto& x : e) w.push_back(x.template get<Precision>());
         buf = w;
     };
-    contraction("0", M0_weights);
-    contraction("1", M1_weights);
+    for (int t = 0; t < num_layers; ++t) {
+        scale("A" + std::to_string(t), layers[t].A_splines);
+        contraction(std::to_string(t), layers[t].M_weights);
+    }
 
     {
-        std::vector<Precision> wh1;
-        for (double v : js.at("H1_weights").get<std::vector<double>>()) wh1.push_back(Precision(v));
         std::vector<std::array<long, 3>> blocks;
         for (long L = 0; L <= L_max; ++L) blocks.push_back({L*CN*C, CN, C});
-        set_weight(H1_weights, wh1, blocks);
-        const auto wh = js.at("H2_weights_for_M0").get<std::vector<std::vector<double>>>();
-        const auto wm = js.at("H2_weights_for_M1").get<std::vector<double>>();
-        const auto r1 = js.at("readout_2_weights_1").get<std::vector<double>>();
-        if (r1.size() != 16*CN) throw std::runtime_error(prefix + "readout 2 must have 16 hidden units");
-        std::vector<Precision> fh((long)T*16*CN), fm(16*CN), rb(16*T);
-        for (int hh = 0; hh < 16; ++hh)
-            for (int k = 0; k < CN; ++k) {
-                for (int t = 0; t < T; ++t) {
-                    double s = 0;
-                    for (int kp = 0; kp < CN; ++kp) s += wh[t][k*CN + kp]*r1[hh*CN + kp];
-                    fh[((long)t*16 + hh)*CN + k] = Precision(s);
-                }
-                double s = 0;
-                for (int kp = 0; kp < CN; ++kp) s += wm[k*CN + kp]*r1[hh*CN + kp];
-                fm[hh*CN + k] = Precision(s);
-            }
-        if (js.contains("H2_bias")) {
-            const auto hb = js.at("H2_bias").get<std::vector<std::vector<double>>>();
-            for (int t = 0; t < T; ++t)
-                for (int hh = 0; hh < 16; ++hh) {
-                    double s = 0;
-                    for (int kp = 0; kp < CN; ++kp) s += hb[t][kp]*r1[hh*CN + kp];
-                    rb[t*16 + hh] = Precision(s);
-                }
+        set_weight(layers[1].H_weights, js.at("H1_weights").get<std::vector<Precision>>(), blocks);
+        if (num_layers > 2) {
+            set_weight(layers[2].H_weights, js.at("H2_input_weights_for_M1").get<std::vector<Precision>>(), blocks);
+            set_weight(layers[2].H_weights_for_M0, js.at("H2_input_weights_for_M0").get<std::vector<Precision>>(),
+                       blocks);
         }
-        z_weights_for_M0 = fh;
-        z_weights_for_M1 = fm;
-        z_bias = rb;
-        std::vector<Precision> r1w, r2w;
-        for (double v : js.at("readout_1_weights_for_M0").get<std::vector<double>>()) r1w.push_back(Precision(v));
-        for (double v : js.at("readout_2_weights_2").get<std::vector<double>>()) r2w.push_back(Precision(v));
-        readout_1_weights_for_M0 = r1w;
-        readout_2_weights_2 = r2w;
+        readout_2_weights_1 = js.at("readout_2_weights_1").get<std::vector<double>>();
+        const auto& r1 = readout_2_weights_1;
+        if (r1.size() != 16*CN) throw std::runtime_error(prefix + "readout 2 must have 16 hidden units");
+        for (int t = 0; t < num_layers; ++t) {
+            const auto& wj = js.at("H" + std::to_string(num_layers) + "_weights_for_M" + std::to_string(t));
+            const int copies = t == 0 ? T : 1;
+            std::vector<Precision> fh((long)copies*16*CN);
+            for (int c = 0; c < copies; ++c) {
+                const auto wh = (t == 0 ? wj[wj.size() == 1 ? 0 : c] : wj).get<std::vector<double>>();
+                for (int hh = 0; hh < 16; ++hh)
+                    for (int k = 0; k < CN; ++k) {
+                        double s = 0;
+                        for (int kp = 0; kp < CN; ++kp) s += wh[k*CN + kp]*r1[hh*CN + kp];
+                        fh[((long)c*16 + hh)*CN + k] = Precision(s);
+                    }
+            }
+            layers[t].z_weights = fh;
+        }
+        z_bias.assign(16*T, 0.f);
+        readout_1_weights_for_M0 = js.at("readout_1_weights_for_M0").get<std::vector<Precision>>();
+        readout_2_weights_2 = js.at("readout_2_weights_2").get<std::vector<Precision>>();
+        if (js.contains("readout_2_weights_mid")) {
+            readout_2_weights_mid = js.at("readout_2_weights_mid").get<std::vector<Precision>>();
+            readout_2_bias_mid = js.at("readout_2_bias_mid").get<std::vector<Precision>>();
+            if (readout_2_weights_mid.size() != 16*16 or readout_2_bias_mid.size() != 16)
+                throw std::runtime_error(prefix + "the middle layer of readout 2 must have 16 units");
+        }
         readout_2_scale_factor = js.at("readout_2_scale_factor").get<Precision>();
-        atomic_energies = js.at("atomic_energies").get<std::vector<double>>();
     }
 
     if (gated) {
-        auto flat = [](const json& j) {
-            std::vector<Precision> v;
-            for (const auto& r : j) for (const auto& x : r) v.push_back(x.get<Precision>());
-            return v;
-        };
-        residual_0 = flat(js.at("residual_0"));
         std::vector<std::array<long, 3>> blocks;
         for (long l = 0; l < 4; ++l) blocks.push_back({l*CN*CN, CN, CN});
-        set_weight(linear_2_0, flat(js.at("linear_2_0")), blocks);
-        set_weight(linear_2_1, flat(js.at("linear_2_1")), blocks);
+        for (int t = 0; t < num_layers; ++t) {
+            const auto w = flatten(js.at("linear_2_" + std::to_string(t)));
+            set_weight(layers[t].linear_2, std::vector<Precision>(w.begin(), w.end()), blocks);
+        }
         blocks.clear();
         for (long L = 0, o = 0; L <= L_max; o += (long)C*width[L++]) blocks.push_back({o, C, width[L]});
-        set_weight(residual_1_weights, js.at("residual_1_weights").get<std::vector<Precision>>(), blocks);
+        for (int t = 1; t < num_layers; ++t)
+            set_weight(layers[t].residual_weights,
+                       js.at("residual_" + std::to_string(t) + "_weights").get<std::vector<Precision>>(), blocks);
     }
 
-    if (js.contains("H1_bias")) {
-        std::vector<Precision> b;
-        for (const auto& r : js.at("H1_bias")) for (const auto& x : r) b.push_back(x.get<Precision>());
-        H1_bias = b;
+    const json maps = js.value("embedding_maps", json::object());
+    for (const std::string key : {"H0_weights", "residual_0", "H1_bias", "H2_input_bias", "H2_bias", "H3_bias",
+                                  "atomic_energies"}) {
+        if (not js.contains(key) or (key == "H0_weights" and compressed)) continue;
+        if (maps.contains(key)) constants.push_back({key, flatten(js.at(key)), flatten(maps.at(key))});
+        else set_constant(key, flatten(js.at(key)));
+    }
+    if (js.contains("embedding")) {
+        if (compressed)
+            throw std::runtime_error(prefix + "models with total charge and spin need an exact first-layer basis");
+        for (const auto& f : js.at("embedding").at("features"))
+            features.push_back({f.at("name").get<std::string>(), f.at("offset").get<long>(),
+                                long(f.at("weights").size()), flatten(f.at("weights"))});
+        projection = flatten(js.at("embedding").at("projection"));
+        set_charge_spin(0, 1);
+    }
+    if (features.empty()) {
+        first_U = std::vector<double>();
+        first_A0w = std::vector<double>();
     }
 
     has_zbl = js.at("has_zbl").get<bool>();
@@ -1500,7 +1725,7 @@ void MACEFoundation<Precision>::products()
 {
     constexpr int rows = sizeof(Precision) == 4 ? 6 : 3;
 #pragma omp parallel
-    for (const auto& [m, n, k, A, lda, B, C, ldc] : queue)
+    for (const auto& [m, n, k, A, lda, B, C, ldc, add] : queue)
 #pragma omp for collapse(2) schedule(static) nowait
         for (int i0 = 0; i0 < m; i0 += rows)
             for (int j0 = 0; j0 < n; j0 += 16) {
@@ -1512,7 +1737,13 @@ void MACEFoundation<Precision>::products()
                     for (int r = 0; r < rows; ++r)
 #pragma omp simd
                         for (int j = 0; j < 16; ++j) c[r][j] += a[r][q]*b[q*16 + j];
-                for (int r = 0; r < std::min(rows, m - i0); ++r) std::copy_n(c[r], 16, C + (long)(i0 + r)*ldc + j0);
+                for (int r = 0; r < std::min(rows, m - i0); ++r) {
+                    Precision* out = C + (long)(i0 + r)*ldc + j0;
+                    if (add)
+                        for (int j = 0; j < 16; ++j) out[j] += c[r][j];
+                    else
+                        std::copy_n(c[r], 16, out);
+                }
             }
     queue.clear();
 }

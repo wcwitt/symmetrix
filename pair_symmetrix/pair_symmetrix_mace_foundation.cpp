@@ -220,13 +220,21 @@ template <class Sh>
 void PairSymmetrixMACEFoundation<Precision>::compute_node_energies_forces()
 {
     // E = \sum_i E_i,  \mathbf{r}_{ij} = \mathbf{x}_j - \mathbf{x}_i,  \mathbf{F}_{ij} = -\partial E / \partial \mathbf{r}_{ij},  \bar{X} = \partial E / \partial X
-    mace->template compute_first_layer<Sh>();
-    if (exchange) comm->forward_comm(this);
-    mace->template compute_second_layer<Sh>();
+    for (int t = 0; t < Sh::layers; ++t) {
+        mace->template compute_layer<Sh>(t);
+        if (exchange and t + 1 < Sh::layers) {
+            layer = t + 1;
+            comm->forward_comm(this);
+        }
+    }
     mace->template compute_readouts<Sh>();
-    mace->template reverse_second_layer<Sh>();
-    if (exchange) comm->reverse_comm(this);
-    mace->template reverse_first_layer<Sh>();
+    for (int t = Sh::layers - 1; t >= 0; --t) {
+        mace->template reverse_layer<Sh>(t);
+        if (exchange and t > 0) {
+            layer = t;
+            comm->reverse_comm(this);
+        }
+    }
 }
 
 /* ----------------------------------------------------------------------
@@ -254,13 +262,21 @@ template <typename Precision>
 void PairSymmetrixMACEFoundation<Precision>::settings(int narg, char **arg)
 {
   std::string mode = (comm->nprocs == 1) ? "no_domain_decomposition" : "mpi_message_passing";
-  if (narg == 1) {
-    mode = std::string(arg[0]);
+  int iarg = 0;
+  if (narg > 0 and std::string(arg[0]) != "charge" and std::string(arg[0]) != "spin") {
+    mode = std::string(arg[iarg++]);
     if (mode != "no_domain_decomposition" and mode != "mpi_message_passing")
       error->all(FLERR, "The command \'pair_style {} {}\' is invalid", force->pair_style, mode);
-  } else if (narg > 1) {
-    error->all(FLERR, "Too many pair_style arguments for {}", force->pair_style);
   }
+  charge = 0;
+  spin = 1;
+  for (; iarg < narg; iarg += 2) {
+    const std::string key = arg[iarg];
+    if ((key != "charge" and key != "spin") or iarg + 1 == narg)
+      error->all(FLERR, "Unknown or incomplete pair_style {} keyword {}", force->pair_style, key);
+    (key == "charge" ? charge : spin) = utils::numeric(FLERR, arg[iarg + 1], false, lmp);
+  }
+  if (mace) set_charge_spin();
 
   if (mode == "no_domain_decomposition" and comm->nprocs != 1)
     error->all(FLERR, "Cannot use no_domain_decomposition with multiple MPI processes");
@@ -283,6 +299,7 @@ void PairSymmetrixMACEFoundation<Precision>::coeff(int narg, char **arg)
   utils::logmesg(lmp, "Loading MACE foundation model from \'{}\' ... ", arg[2]);
   mace = std::make_unique<MACEFoundation<Precision>>(arg[2], std::string(force->pair_style) + ": ");
   utils::logmesg(lmp, "success\n");
+  set_charge_spin();
 
   mace_types.assign(narg-3, -1);
   for (int i=3; i<narg; ++i) {
@@ -304,6 +321,18 @@ void PairSymmetrixMACEFoundation<Precision>::coeff(int narg, char **arg)
   for (int i=1; i<atom->ntypes+1; i++)
     for (int j=i; j<atom->ntypes+1; j++)
       setflag[i][j] = 1;
+}
+
+/* ---------------------------------------------------------------------- */
+
+template <typename Precision>
+void PairSymmetrixMACEFoundation<Precision>::set_charge_spin()
+{
+  try {
+    mace->set_charge_spin(charge, spin);
+  } catch (std::exception& e) {
+    error->all(FLERR, "{}: {}", force->pair_style, e.what());
+  }
 }
 
 /* ----------------------------------------------------------------------
@@ -346,7 +375,7 @@ int PairSymmetrixMACEFoundation<Precision>::pack_forward_comm(int n, int *list, 
   for (int ii=0; ii<n; ++ii)
     for (int LM=0; LM<mace->num_LM; ++LM)
       for (int k=0; k<C; ++k)
-        buf[(ii*mace->num_LM+LM)*C+k] = mace->H1[row(LM, mace->row_of_atom[list[ii]], mace->NR)*C+k];
+        buf[(ii*mace->num_LM+LM)*C+k] = mace->layers[layer].H[row(LM, mace->row_of_atom[list[ii]], mace->NR)*C+k];
   return n*mace->num_LM*C;
 }
 
@@ -359,7 +388,8 @@ void PairSymmetrixMACEFoundation<Precision>::unpack_forward_comm(int n, int firs
   for (int i=0; i<n; ++i)
     for (int LM=0; LM<mace->num_LM; ++LM)
       for (int k=0; k<C; ++k)
-        mace->H1[row(LM, mace->row_of_atom[first+i], mace->NR)*C+k] = Precision(buf[(i*mace->num_LM+LM)*C+k]);
+        mace->layers[layer].H[row(LM, mace->row_of_atom[first+i], mace->NR)*C+k] =
+            Precision(buf[(i*mace->num_LM+LM)*C+k]);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -371,7 +401,7 @@ int PairSymmetrixMACEFoundation<Precision>::pack_reverse_comm(int n, int first, 
   for (int i=0; i<n; ++i)
     for (int LM=0; LM<mace->num_LM; ++LM)
       for (int k=0; k<C; ++k)
-        buf[(i*mace->num_LM+LM)*C+k] = mace->H1_adj[row(LM, mace->row_of_atom[first+i], mace->NR)*C+k];
+        buf[(i*mace->num_LM+LM)*C+k] = mace->layers[layer].H_adj[row(LM, mace->row_of_atom[first+i], mace->NR)*C+k];
   return n*mace->num_LM*C;
 }
 
@@ -384,7 +414,8 @@ void PairSymmetrixMACEFoundation<Precision>::unpack_reverse_comm(int n, int *lis
   for (int ii=0; ii<n; ++ii)
     for (int LM=0; LM<mace->num_LM; ++LM)
       for (int k=0; k<C; ++k)
-        mace->H1_adj[row(LM, mace->row_of_atom[list[ii]], mace->NR)*C+k] += Precision(buf[(ii*mace->num_LM+LM)*C+k]);
+        mace->layers[layer].H_adj[row(LM, mace->row_of_atom[list[ii]], mace->NR)*C+k] +=
+            Precision(buf[(ii*mace->num_LM+LM)*C+k]);
 }
 
 /* ---------------------------------------------------------------------- */

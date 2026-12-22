@@ -7,7 +7,9 @@ from ase.calculators.calculator import BaseCalculator, all_changes
 class MACEFoundation(BaseCalculator):
     implemented_properties = ["energy", "free_energy", "energies", "forces", "stress"]
 
-    def __init__(self, model_file, device="cuda", dtype="float64", skin=1.0):
+    def __init__(
+        self, model_file, device="cuda", dtype="float64", skin=1.0, charge=0.0, spin=1.0
+    ):
         from ._mace_foundation import MACEFoundation as Evaluator
 
         warnings.warn(
@@ -17,14 +19,38 @@ class MACEFoundation(BaseCalculator):
         )
         BaseCalculator.__init__(self)
         self.evaluator = Evaluator(str(model_file), device, dtype, skin)
+        self.charge, self.spin = float(charge), float(spin)
+        self._charge_spin = (0.0, 1.0)
+        self._set_charge_spin(self.charge, self.spin)
 
     def get_spin_polarized(self):
         return False
+
+    def total_charge_spin(self, atoms):
+        if not self.evaluator.has_charge_spin:
+            return self.charge, self.spin
+        return float(atoms.info.get("charge", self.charge)), float(
+            atoms.info.get("spin", self.spin)
+        )
+
+    def _set_charge_spin(self, charge, spin):
+        if (charge, spin) != self._charge_spin:
+            self.evaluator.set_charge_spin(charge, spin)
+            self._charge_spin = (charge, spin)
+
+    def check_state(self, atoms, tol=1e-15):
+        changes = super().check_state(atoms, tol)
+        if self.atoms is not None and self.total_charge_spin(
+            atoms
+        ) != self.total_charge_spin(self.atoms):
+            changes.append("info")
+        return changes
 
     def calculate(self, atoms=None, properties=["energy"], system_changes=all_changes):
         if atoms is not None:
             self.atoms = atoms.copy()
         a = self.atoms
+        self._set_charge_spin(*self.total_charge_spin(a))
         energy, forces, virial, energies = self.evaluator.compute(
             a.positions, a.numbers, a.cell.array, a.pbc, "energies" in properties
         )

@@ -21,6 +21,8 @@ struct MACEFoundationCPU : Evaluator {
     MACEFoundationCPU(const std::string& file, double skin);
     double compute(int n, const double* x, const int* numbers, const double* cell, const bool* pbc,
                    double* forces, double* virial, double* energies) override;
+    bool has_charge_spin() const override { return not mace.features.empty(); }
+    void set_charge_spin(double charge, double spin) override { mace.set_charge_spin(charge, spin); }
     template <class Sh> void compute_node_energies_forces();
 
     MACEFoundation<Precision> mace;
@@ -206,11 +208,9 @@ template <class Sh>
 void MACEFoundationCPU<Precision>::compute_node_energies_forces()
 {
     // E = \sum_i E_i,  \mathbf{r}_{ij} = \mathbf{x}_j - \mathbf{x}_i,  \mathbf{F}_{ij} = -\partial E / \partial \mathbf{r}_{ij},  \bar{X} = \partial E / \partial X
-    mace.template compute_first_layer<Sh>();
-    mace.template compute_second_layer<Sh>();
+    for (int t = 0; t < Sh::layers; ++t) mace.template compute_layer<Sh>(t);
     mace.template compute_readouts<Sh>();
-    mace.template reverse_second_layer<Sh>();
-    mace.template reverse_first_layer<Sh>();
+    for (int t = Sh::layers - 1; t >= 0; --t) mace.template reverse_layer<Sh>(t);
 }
 
 }  // namespace

@@ -212,7 +212,9 @@ PYBIND11_MODULE(_mace_foundation, m)
                                       energies ? e.mutable_data() : nullptr);
             }
             return py::make_tuple(energy, forces, virial, energies ? py::object(e) : py::none());
-        }, py::arg("x"), py::arg("numbers"), py::arg("cell"), py::arg("pbc"), py::arg("energies") = false);
+        }, py::arg("x"), py::arg("numbers"), py::arg("cell"), py::arg("pbc"), py::arg("energies") = false)
+        .def_property_readonly("has_charge_spin", &Evaluator::has_charge_spin)
+        .def("set_charge_spin", &Evaluator::set_charge_spin, py::arg("charge"), py::arg("spin"));
 
     m.def("neighbor_list", [](Array<double> x, Array<double> cell, Array<bool> pbc, double cutoff) {
         const int n = int(x.size()/3);

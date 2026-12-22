@@ -386,6 +386,8 @@ void PairSymmetrixMACEFoundationKokkos<Precision, mixed>::compute_shape(int efla
       G.Phi1, G.A1, G.H1_adj, G.A1_adj, G.dPhi1, G.M0_adj, G.A0_adj, G.Phi0_adj, G.s0, G.s1, G.dot0, G.dot1,
       G.node_energies, mace->scan_storage.p, G.X0, G.X1, G.Tg, G.T_adj, G.X_adj, G.B1, G.B1_adj, G.M0s_adj,
       G.M1, G.M1_adj};
+  const auto buffers = mace->layer_buffers();
+  key.insert(key.end(), buffers.begin(), buffers.end());
   for (const auto& [b, e, t] : mace->segments)
     key.insert(key.end(), {(const void*)(long)b, (const void*)(long)e, (const void*)(long)t});
   const bool capture = mace->N > 0 and key != captured;
@@ -424,7 +426,7 @@ void PairSymmetrixMACEFoundationKokkos<Precision, mixed>::compute_node_energies_
 {
   // E = \sum_i E_i,  \mathbf{r}_{ij} = \mathbf{x}_j - \mathbf{x}_i,  \mathbf{F}_{ij} = -\partial E / \partial \mathbf{r}_{ij},  \bar{X} = \partial E / \partial X
   constexpr int C = Sh::C;
-  auto run = [&](int part, auto&& kernels) {
+  auto run = [&](int part, bool adj, auto&& kernels) {
     if (capture) {
       if (graphs[part]) CHECK(cudaGraphExecDestroy(graphs[part]));
       cudaGraph_t graph;
@@ -437,40 +439,61 @@ void PairSymmetrixMACEFoundationKokkos<Precision, mixed>::compute_node_energies_
     CHECK(cudaEventRecord(ev_in, caller));
     CHECK(cudaStreamWaitEvent(mace->stream, ev_in));
     if (mace->N > 0) CHECK(cudaGraphLaunch(graphs[part], mace->stream));
-    else if (part == 1 and exchange)
+    else if (adj)
       CHECK(cudaMemsetAsync(H1_adj_ex.data(), 0, (size_t)nall*Sh::num_LM*C*sizeof(double), mace->stream));
     CHECK(cudaEventRecord(ev_out, mace->stream));
     CHECK(cudaStreamWaitEvent(caller, ev_out));
   };
+  constexpr int L = Sh::layers;
   if (exchange) {
     const int ext_blocks = blocks((long)nall*Sh::num_LM*C, 256);
-    run(0, [&] {
+    auto exchange_layer = [&](int t, double* buf, int direction) {
+      Model<Precision> Mt = M;
+      Graph<Precision> Gt = G;
+      mace->bind(t, Mt, Gt);
+      k_exchange<Sh><<<ext_blocks, 256, 0, mace->stream>>>(Gt, nlocal, nall, buf, direction);
+    };
+    run(0, false, [&] {
       compute_edges(M, G, A);
-      mace->template compute_first_layer<Sh>(M, G);
-      k_exchange<Sh><<<ext_blocks, 256, 0, mace->stream>>>(G, nlocal, nall, H1_ex.data(), 0);
+      mace->template compute_layer<Sh>(0, M, G);
+      exchange_layer(1, H1_ex.data(), 0);
     });
     comm->forward_comm(this);
-    run(1, [&] {
-      k_exchange<Sh><<<ext_blocks, 256, 0, mace->stream>>>(G, nlocal, nall, H1_ex.data(), 1);
-      mace->template compute_second_layer<Sh>(M, G);
+    for (int t = 1; t + 1 < L; ++t) {
+      run(t, false, [&] {
+        exchange_layer(t, H1_ex.data(), 1);
+        mace->template compute_layer<Sh>(t, M, G);
+        exchange_layer(t + 1, H1_ex.data(), 0);
+      });
+      comm->forward_comm(this);
+    }
+    run(L - 1, true, [&] {
+      exchange_layer(L - 1, H1_ex.data(), 1);
+      mace->template compute_layer<Sh>(L - 1, M, G);
       mace->template compute_readouts<Sh>(M, G);
-      mace->template reverse_second_layer<Sh>(M, G);
-      k_exchange<Sh><<<ext_blocks, 256, 0, mace->stream>>>(G, nlocal, nall, H1_adj_ex.data(), 2);
+      mace->template reverse_layer<Sh>(L - 1, M, G);
+      exchange_layer(L - 1, H1_adj_ex.data(), 2);
     });
     comm->reverse_comm(this);
-    run(2, [&] {
-      k_exchange<Sh><<<ext_blocks, 256, 0, mace->stream>>>(G, nlocal, nall, H1_adj_ex.data(), 3);
-      mace->template reverse_first_layer<Sh>(M, G);
+    for (int t = L - 2; t > 0; --t) {
+      run(2*L - 2 - t, true, [&] {
+        exchange_layer(t + 1, H1_adj_ex.data(), 3);
+        mace->template reverse_layer<Sh>(t, M, G);
+        exchange_layer(t, H1_adj_ex.data(), 2);
+      });
+      comm->reverse_comm(this);
+    }
+    run(2*L - 2, false, [&] {
+      exchange_layer(1, H1_adj_ex.data(), 3);
+      mace->template reverse_layer<Sh>(0, M, G);
       compute_forces(M, G, A);
     });
   } else {
-    run(0, [&] {
+    run(0, false, [&] {
       compute_edges(M, G, A);
-      mace->template compute_first_layer<Sh>(M, G);
-      mace->template compute_second_layer<Sh>(M, G);
+      for (int t = 0; t < L; ++t) mace->template compute_layer<Sh>(t, M, G);
       mace->template compute_readouts<Sh>(M, G);
-      mace->template reverse_second_layer<Sh>(M, G);
-      mace->template reverse_first_layer<Sh>(M, G);
+      for (int t = L - 1; t >= 0; --t) mace->template reverse_layer<Sh>(t, M, G);
       compute_forces(M, G, A);
     });
   }
@@ -546,13 +569,21 @@ template<typename Precision, bool mixed>
 void PairSymmetrixMACEFoundationKokkos<Precision, mixed>::settings(int narg, char **arg)
 {
   std::string mode = (comm->nprocs == 1) ? "no_domain_decomposition" : "mpi_message_passing";
-  if (narg == 1) {
-    mode = std::string(arg[0]);
+  int iarg = 0;
+  if (narg > 0 and std::string(arg[0]) != "charge" and std::string(arg[0]) != "spin") {
+    mode = std::string(arg[iarg++]);
     if (mode != "no_domain_decomposition" and mode != "mpi_message_passing")
       error->all(FLERR, "The command \'pair_style {} {}\' is invalid", force->pair_style, mode);
-  } else if (narg > 1) {
-    error->all(FLERR, "Too many pair_style arguments for {}", force->pair_style);
   }
+  charge = 0;
+  spin = 1;
+  for (; iarg < narg; iarg += 2) {
+    const std::string key = arg[iarg];
+    if ((key != "charge" and key != "spin") or iarg + 1 == narg)
+      error->all(FLERR, "Unknown or incomplete pair_style {} keyword {}", force->pair_style, key);
+    (key == "charge" ? charge : spin) = utils::numeric(FLERR, arg[iarg + 1], false, lmp);
+  }
+  if (mace) set_charge_spin();
 
   if (mode == "no_domain_decomposition" and comm->nprocs != 1)
     error->all(FLERR, "Cannot use no_domain_decomposition with multiple MPI processes");
@@ -581,6 +612,7 @@ void PairSymmetrixMACEFoundationKokkos<Precision, mixed>::coeff(int narg, char *
   captured.clear();
   ready = false;
   utils::logmesg(lmp, "success\n");
+  set_charge_spin();
 
   mace_types = Kokkos::View<int*>("mace_types", narg-3);
   auto h_mace_types = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), mace_types);
@@ -604,6 +636,19 @@ void PairSymmetrixMACEFoundationKokkos<Precision, mixed>::coeff(int narg, char *
   for (int i=1; i<atom->ntypes+1; i++)
     for (int j=i; j<atom->ntypes+1; j++)
       setflag[i][j] = 1;
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<typename Precision, bool mixed>
+void PairSymmetrixMACEFoundationKokkos<Precision, mixed>::set_charge_spin()
+{
+  try {
+    mace->set_charge_spin(charge, spin);
+  } catch (std::exception& e) {
+    error->all(FLERR, "{}: {}", force->pair_style, e.what());
+  }
+  captured.clear();
 }
 
 /* ----------------------------------------------------------------------

@@ -81,6 +81,8 @@ atoms.calc = MACEFoundation("model.json", device="cuda", dtype="float64")
 ```
 evaluates them with the arithmetic of that pair style and a neighbor list of its own (built again when an atom has moved
 by half of `skin`, 1 A by default), on CPUs with OpenMP threads, or on the GPU when CUDA was found at install time.
+For models with a total charge and spin embedding (MACE-OMOL-0), `atoms.info["charge"]` and `atoms.info["spin"]` (the
+multiplicity) set those of each structure, as in mace-torch; the `charge` and `spin` arguments give the defaults (0 and 1).
 The GPU code is built for the GPUs of the installing machine (for all major architectures, slowly, if it has none);
 elsewhere pass the architecture, e.g. `pip install ... -C cmake.define.CMAKE_CUDA_ARCHITECTURES=80`.
 `NequIPFoundation` does the same for the models of `pair_style symmetrix/nequip/foundation`:

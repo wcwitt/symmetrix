@@ -54,6 +54,9 @@ class PairSymmetrixMACEFoundation : public Pair {
   std::unique_ptr<MACEFoundation<Precision>> mace;
   std::vector<int> mace_types;
   bool exchange = false;
+  int layer = 1;
+  double charge = 0, spin = 1;
+  void set_charge_spin();
   int nlocal = 0;
   int nall = 0;
   void allocate();

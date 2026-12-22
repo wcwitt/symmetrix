@@ -10,6 +10,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -40,6 +41,7 @@ template <class real> struct Model {
     int zbl_p;
     bool ordered;
     const real *residual_0, *H1_bias, *z_bias;
+    const real *z_weights_for_Mm, *readout_2_weights_mid, *readout_2_bias_mid;
 };
 
 template <class real> struct Graph {
@@ -55,6 +57,7 @@ template <class real> struct Graph {
     double* node_energies;
     unsigned* err;
     real *X0, *X1, *Tg, *T_adj, *X_adj, *B1, *B1_adj, *M0s_adj, *M1, *M1_adj;
+    real *Mm, *Mms_adj;
 };
 
 }  // namespace mace_foundation
@@ -142,10 +145,10 @@ Graph<Precision> graph() const;
 
 // Node energies and forces
 Buffer<double> node_energies, outputs;
-template <class Sh> void compute_first_layer(const Model<Precision>&, const Graph<Precision>&);
-template <class Sh> void compute_second_layer(const Model<Precision>&, const Graph<Precision>&);
+template <class Sh> void compute_layer(int, const Model<Precision>&, const Graph<Precision>&);
 template <class Sh> void compute_readouts(const Model<Precision>&, const Graph<Precision>&);
-template <class Sh> void reverse_second_layer(const Model<Precision>&, const Graph<Precision>&);
+template <class Sh> void reverse_layer(int, const Model<Precision>&, const Graph<Precision>&);
+template <class Sh> void compute_first_layer(const Model<Precision>&, const Graph<Precision>&);
 template <class Sh> void reverse_first_layer(const Model<Precision>&, const Graph<Precision>&);
 
 // ZBL
@@ -159,6 +162,10 @@ int K;
 double r_min, h;
 int NB, K0;
 Buffer<Precision> basis;
+int num_channels_0, first_nb, first_width[4];
+bool agnostic_Q;
+std::vector<double> first_U, first_A0w;
+void build_Q(const std::vector<double>&);
 
 // A0
 Buffer<Precision> Phi0, Phi0_adj, A0, A0_adj;
@@ -170,35 +177,41 @@ Buffer<Precision> A0_splines, s0, dot0;
 // M0
 Buffer<Precision> M0_weights, M0, M0_adj;
 
-// H1
-Weight H1_weights;
-Buffer<Precision> H1_bias, H1, H1_adj;
+// Layers after the first
+struct Layer {
+    Weight H_weights, H_weights_for_M0, A_weights, linear_2, residual_weights;
+    std::vector<long> A_weights_offset;
+    Buffer<Precision> H_bias, R, A_splines, M_weights, z_weights;
+    Buffer<__half2> Rh;
+    Buffer<Precision> H, H_adj, A, A_adj, s, dot, X, B, B_adj, M, M_adj, Ms_adj;
+};
+int num_layers;
+std::array<Layer, 3> layers;
+void bind(int, Model<Precision>&, Graph<Precision>&, bool = false) const;
+std::vector<const void*> layer_buffers() const;
 
 // Phi1
-Buffer<Precision> R1;
-Buffer<__half2> R1h;
 Buffer<Precision> Phi1, dPhi1;
 
-// A1
-Weight A1_weights;
-std::vector<long> A1_weights_offset;
-Buffer<Precision> A1, A1_adj;
-
-// A1 rescaling
-Buffer<Precision> A1_splines, s1, dot1;
-
-// M1
-Buffer<Precision> M1_weights, M1, M1_adj;
-
 // Gates
-Weight linear_2_0, linear_2_1, residual_1_weights;
-Buffer<Precision> residual_0, Tg, T_adj, X0, X1, X_adj, B1, B1_adj;
+Weight linear_2_0;
+Buffer<Precision> residual_0, Tg, T_adj, X0, X_adj;
 
 // Readouts
-Buffer<Precision> z_weights_for_M0, z_weights_for_M1, z_bias;
-Buffer<Precision> readout_1_weights_for_M0, readout_2_weights_2;
+Buffer<Precision> z_weights_for_M0, z_bias;
+Buffer<Precision> readout_1_weights_for_M0, readout_2_weights_2, readout_2_weights_mid, readout_2_bias_mid;
 Precision readout_2_scale_factor;
 Buffer<Precision> M0s_adj;
+std::vector<double> readout_2_weights_1;
+
+// Total charge and spin
+struct Feature { std::string name; long offset, rows; std::vector<double> table; };
+struct Constant { std::string key; std::vector<double> base, map; };
+std::vector<Feature> features;
+std::vector<double> projection;
+std::vector<Constant> constants;
+void set_charge_spin(double, double);
+void set_constant(const std::string&, const std::vector<double>&);
 
 // Matrix products
 std::vector<GemmDesc<Precision>> queue;
@@ -534,7 +547,8 @@ template <class real> __global__ void k_zbl(Model<real> M, Graph<real> G) {
 }
 
 template <int NB, class real>
-__global__ void __launch_bounds__(NB, (NB == 96 ? 6 : 16)*4/sizeof(real)) k_Phi0(Model<real> M, Graph<real> G) {
+__global__ void __launch_bounds__(NB, (NB == 160 ? 3 : NB == 128 ? 4 : NB == 96 ? 6 : 16)*4/sizeof(real))
+k_Phi0(Model<real> M, Graph<real> G) {
     constexpr int CB = NB/32;
     __shared__ Staged<real> st[CB][32];
     const int w = threadIdx.x >> 5;
@@ -572,8 +586,9 @@ __global__ void __launch_bounds__(NB, (NB == 96 ? 6 : 16)*4/sizeof(real)) k_Phi0
 }
 
 template <int NB, class real>
-__global__ void __launch_bounds__(2*NB, (NB == 32 ? 12 : NB == 96 ? 5 : 8)*4/sizeof(real)) k_Phi0_reverse(Model<real> M,
-        Graph<real> G) {
+__global__ void
+__launch_bounds__(2*NB, (NB == 32 ? 12 : NB == 160 ? 3 : NB == 128 ? 4 : NB == 96 ? 5 : 8)*4/sizeof(real))
+k_Phi0_reverse(Model<real> M, Graph<real> G) {
     __shared__ Staged<real> st[32];
     const int n = blockIdx.x;
     const int g = threadIdx.x/NB;
@@ -614,7 +629,7 @@ __global__ void __launch_bounds__(2*NB, (NB == 32 ? 12 : NB == 96 ? 5 : 8)*4/siz
     }
 }
 
-template <class Sh, int LAYER> using MTables = std::conditional_t<LAYER == 0, Sh, Tables<0>>;
+template <class Sh, int LAYER> using MTables = std::conditional_t<LAYER == 0, Sh, typename Sh::Last>;
 template <class Sh, int LAYER, class real> __global__ void __launch_bounds__(Sh::CN) k_M(Model<real> M, Graph<real> G) {
     using T = MTables<Sh, LAYER>;
     constexpr int C = Sh::CN;
@@ -804,13 +819,16 @@ template <class Sh, class real> __global__ void __launch_bounds__(Sh::CN) k_read
     const int warp = k >> 5;
     const real h1 = G.M0[(long)n*C + k];
     const real m1 = G.M1[(long)n*C + k];
+    const real mm = Sh::layers > 2 ? G.Mm[(long)n*C + k] : 0;
     real f1[16], f2[16];
     for (int h = 0; h < 16; ++h) {
         f1[h] = M.z_weights_for_M0[((long)t*16 + h)*C + k];
         f2[h] = M.z_weights_for_M1[h*C + k];
     }
     for (int h = 0; h <= 16; ++h) {
-        const real v = warp_sum(h < 16 ? h1*f1[h] + m1*f2[h] : M.readout_1_weights_for_M0[k]*h1);
+        real v = h < 16 ? h1*f1[h] + m1*f2[h] : M.readout_1_weights_for_M0[k]*h1;
+        if (Sh::layers > 2 and h < 16) v += mm*M.z_weights_for_Mm[h*C + k];
+        v = warp_sum(v);
         if (lane == 0) part[h][warp] = v;
     }
     __syncthreads();
@@ -819,9 +837,29 @@ template <class Sh, class real> __global__ void __launch_bounds__(Sh::CN) k_read
         for (int q = 0; q < C/32; ++q) z += part[k][q];
         const real sg = 1/(1 + exp(-z));
         part[k][0] = M.readout_2_scale_factor*z*sg;
-        gz[k] = M.readout_2_weights_2[k]*M.readout_2_scale_factor*sg*(1 + z*(1 - sg));
+        gz[k] = (M.readout_2_weights_mid ? 1 : M.readout_2_weights_2[k])*M.readout_2_scale_factor*sg*(1 + z*(1 - sg));
     }
     __syncthreads();
+    if (M.readout_2_weights_mid) {
+        real u = 0;
+        if (k < 16) {
+            u = M.readout_2_bias_mid[k];
+            for (int h = 0; h < 16; ++h) u += M.readout_2_weights_mid[k*16 + h]*part[h][0];
+        }
+        __syncthreads();
+        if (k < 16) {
+            const real sg = 1/(1 + exp(-u));
+            part[k][0] = M.readout_2_scale_factor*u*sg;
+            part[k][1] = M.readout_2_weights_2[k]*M.readout_2_scale_factor*sg*(1 + u*(1 - sg));
+        }
+        __syncthreads();
+        if (k < 16) {
+            real g = 0;
+            for (int j = 0; j < 16; ++j) g += M.readout_2_weights_mid[j*16 + k]*part[j][1];
+            gz[k] *= g;
+        }
+        __syncthreads();
+    }
     if (k == 0) {
         double E = M.atomic_energies[t];
         for (int q = 0; q < C/32; ++q) E += part[16][q];
@@ -836,6 +874,11 @@ template <class Sh, class real> __global__ void __launch_bounds__(Sh::CN) k_read
     }
     G.M0s_adj[(long)n*C + k] = aH;
     G.M1_adj[(long)n*C + k] = aM;
+    if constexpr (Sh::layers > 2) {
+        real a = 0;
+        for (int h = 0; h < 16; ++h) a += gz[h]*M.z_weights_for_Mm[h*C + k];
+        G.Mms_adj[(long)n*C + k] = a;
+    }
 }
 
 template <class Sh> __device__ __forceinline__ long a_index(int r, int n, int N) {
@@ -913,6 +956,25 @@ __global__ void __launch_bounds__(Sh::CN) k_gate_reverse(Model<real> M, Graph<re
         real d = 0;
         for (int q = 0; q < C/32; ++q) d += part[q];
         (LAYER ? G.dot1 : G.dot0)[n] = d*inv;
+    }
+}
+template <class real> __global__ void k_add(real* y, const real* x, long n) {
+    const long i = (long)blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) y[i] += x[i];
+}
+template <class real> __global__ void k_scale1_reverse(Model<real> M, Graph<real> G) {
+    const int n = (blockIdx.x*blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (n >= G.N) return;
+    const real q1 = G.dot1[n];
+    for (int e = G.start[n] + lane; e < G.start[n+1]; e += 32) {
+        const Edge<real> q = edge(M, G, e);
+        real v, d;
+        cubic(M.A1_splines + ((long)q.pair*M.K + q.knot)*4, 1, 0, q.t, v, d);
+        const real s = q1*d*M.inv_h;
+        G.edge_forces[3*e] += s*q.y;
+        G.edge_forces[3*e+1] += s*q.z;
+        G.edge_forces[3*e+2] += s*q.x;
     }
 }
 template <class Sh, class real> __global__ void k_h1_bias(Model<real> M, Graph<real> G) {
@@ -1190,6 +1252,13 @@ template <class Sh> long r_off(int L) { return (long)Sh::C*(L == 0 ? 0 : Sh::wid
 
 using Matrix = std::vector<double>;
 
+template <class F> void parallel_for(long n, F&& f) {
+    const long w = std::clamp<long>(std::thread::hardware_concurrency(), 1, 32);
+    std::vector<std::thread> pool;
+    for (long i = 0; i < w; ++i) pool.emplace_back([&, i] { for (long j = i; j < n; j += w) f(j); });
+    for (auto& t : pool) t.join();
+}
+
 template <class real>
 void spline(const std::vector<double>& v, const std::vector<double>& d, double h, int num, int f, real* out) {
     const int K = int(v.size()) - 1;
@@ -1233,15 +1302,11 @@ Model<Precision> MACEFoundationCuda<Precision, mixed>::model() const
     M.r_min = Precision(r_min);
     M.inv_h = Precision(1/h);
     M.basis = basis;
-    M.R1 = R1;
-    M.R1h = R1h;
     M.amax = amax;
     M.A0_splines = A0_splines;
-    M.A1_splines = A1_splines;
     M.M0_weights = M0_weights;
-    M.M1_weights = M1_weights;
     M.z_weights_for_M0 = z_weights_for_M0;
-    M.z_weights_for_M1 = z_weights_for_M1;
+    M.z_weights_for_M1 = layers[num_layers - 1].z_weights;
     M.readout_1_weights_for_M0 = readout_1_weights_for_M0;
     M.readout_2_weights_2 = readout_2_weights_2;
     M.readout_2_scale_factor = readout_2_scale_factor;
@@ -1251,18 +1316,70 @@ Model<Precision> MACEFoundationCuda<Precision, mixed>::model() const
     M.zbl_p = zbl_p;
     M.ordered = ordered;
     M.residual_0 = residual_0;
-    M.H1_bias = H1_bias;
     M.z_bias = z_bias;
+    M.z_weights_for_Mm = layers[1].z_weights;
+    M.readout_2_weights_mid = readout_2_weights_mid;
+    M.readout_2_bias_mid = readout_2_bias_mid;
+    Graph<Precision> G{};
+    bind(num_layers - 1, M, G);
     return M;
 }
 
 template <class Precision, bool mixed>
 Graph<Precision> MACEFoundationCuda<Precision, mixed>::graph() const
 {
-    return {N, NR, atom_of_node, elem, row_of_atom, elem_all, count, start, seg, geometry, neigh_indices,
+    Graph<Precision> G{N, NR, atom_of_node, elem, row_of_atom, elem_all, count, start, seg, geometry, neigh_indices,
             row_pair, edge_forces,
-            Phi0, A0, M0, H1, Phi1, A1, H1_adj, A1_adj, dPhi1, M0_adj, A0_adj, Phi0_adj,
-            s0, s1, dot0, dot1, node_energies, err, X0, X1, Tg, T_adj, X_adj, B1, B1_adj, M0s_adj, M1, M1_adj};
+            Phi0, A0, M0, nullptr, Phi1, nullptr, nullptr, nullptr, dPhi1, M0_adj, A0_adj, Phi0_adj,
+            s0, nullptr, dot0, nullptr, node_energies, err, X0, nullptr, Tg, T_adj, X_adj, nullptr, nullptr, M0s_adj,
+            nullptr, nullptr, layers[1].M, layers[1].Ms_adj};
+    Model<Precision> M{};
+    bind(num_layers - 1, M, G);
+    return G;
+}
+
+template <class Precision, bool mixed>
+void MACEFoundationCuda<Precision, mixed>::bind(int t, Model<Precision>& M, Graph<Precision>& G, bool product) const
+{
+    const Layer& ly = layers[t];
+    M.R1 = ly.R;
+    M.R1h = ly.Rh;
+    M.A1_splines = ly.A_splines;
+    M.M1_weights = ly.M_weights;
+    M.H1_bias = ly.H_bias;
+    G.H1 = ly.H;
+    G.H1_adj = ly.H_adj;
+    G.A1 = ly.A;
+    G.A1_adj = ly.A_adj;
+    G.s1 = ly.s;
+    G.dot1 = ly.dot;
+    G.X1 = ly.X;
+    G.B1 = ly.B;
+    G.B1_adj = ly.B_adj;
+    G.M1 = ly.M;
+    G.M1_adj = ly.Ms_adj;
+    if (not product) return;
+    M.M0_weights = ly.M_weights;
+    G.A0 = ly.A;
+    G.A0_adj = ly.A_adj;
+    G.s0 = ly.s;
+    G.dot0 = ly.dot;
+    G.X0 = ly.X;
+    G.M0 = ly.M;
+    G.M0_adj = ly.M_adj;
+    G.M0s_adj = ly.Ms_adj;
+}
+
+template <class Precision, bool mixed>
+std::vector<const void*> MACEFoundationCuda<Precision, mixed>::layer_buffers() const
+{
+    std::vector<const void*> v;
+    for (int t = 1; t < num_layers; ++t) {
+        const Layer& ly = layers[t];
+        v.insert(v.end(), {ly.H, ly.H_adj, ly.A, ly.A_adj, ly.s, ly.dot, ly.X, ly.B, ly.B_adj, ly.M, ly.M_adj,
+                           ly.Ms_adj});
+    }
+    return v;
 }
 
 template <class Precision, bool mixed>
@@ -1288,28 +1405,35 @@ void MACEFoundationCuda<Precision, mixed>::reserve(long E)
     A0_adj.reserve(nn*ar*CN);
     M0.reserve(nn*num_LM*CN);
     M0_adj.reserve(nn*num_LM*CN);
-    H1.reserve(nr*num_LM*C);
-    H1_adj.reserve(nr*num_LM*C);
     Phi1.reserve(nn*num_lme*C);
     dPhi1.reserve(nn*num_lme*C);
-    A1.reserve(nn*ar*CN);
-    A1_adj.reserve(nn*ar*CN);
     if (gated) {
         X0.reserve(nn*16*CN);
-        X1.reserve(nn*16*CN);
         Tg.reserve(nn*16*CN);
         T_adj.reserve(nn*16*CN);
         X_adj.reserve(nn*16*CN);
-        B1.reserve(nn*(4 + num_LM - 1)*CN);
-        B1_adj.reserve(nn*(4 + num_LM - 1)*CN);
+    }
+    for (int t = 1; t < num_layers; ++t) {
+        Layer& ly = layers[t];
+        const long LM = t + 1 < num_layers ? num_LM : 1;
+        ly.H.reserve(nr*num_LM*C);
+        ly.H_adj.reserve(nr*num_LM*C);
+        ly.A.reserve(nn*ar*CN);
+        ly.A_adj.reserve(nn*ar*CN);
+        if (gated) {
+            ly.X.reserve(nn*16*CN);
+            ly.B.reserve(nn*(4 + num_LM - 1)*CN);
+            ly.B_adj.reserve(nn*(4 + num_LM - 1)*CN);
+        }
+        ly.M.reserve(nn*LM*CN);
+        ly.M_adj.reserve(nn*LM*CN);
+        ly.Ms_adj.reserve(nn*CN);
+        ly.s.reserve(nn);
+        ly.dot.reserve(nn);
     }
     M0s_adj.reserve(nn*CN);
-    M1.reserve(nn*CN);
-    M1_adj.reserve(nn*CN);
     s0.reserve(nn);
     dot0.reserve(nn);
-    s1.reserve(nn);
-    dot1.reserve(nn);
     node_energies.reserve(nn);
     size_t bytes = 0;
     cub::DeviceScan::ExclusiveSum(nullptr, bytes, count.p, start.p, int(nn + 1), stream);
@@ -1325,18 +1449,20 @@ void MACEFoundationCuda<Precision, mixed>::compute_first_layer(
     constexpr int C = Sh::C;
     constexpr int CN = Sh::CN;
     const int T = num_elements;
-    if (M.amax) CHECK(cudaMemsetAsync(amax, 0, 12*sizeof(unsigned), stream));
+    if (M.amax) CHECK(cudaMemsetAsync(amax, 0, 16*sizeof(unsigned), stream));
 
     // A0
     // \Phi^{(0)}_{i,lm,bn} = \sum_{j:a_j=b} \beta_{a_ib,n}(r_{ij}) Y_{lm}(\hat{\mathbf{r}}_{ij})
     // A^{(0)}_{i,klm} = \sum_{bn} Q_{a_il,k,bn} \Phi^{(0)}_{i,lm,bn},  \sum_n Q_{al,k,bn} \beta_{ab,n}(r) = \sum_{k'} w_{akl,k'} R^{(0)}_{ab,k'l}(r) H^{(0)}_{b,k'}
-    if (NB == 64) k_Phi0<64><<<dim3(blocks(N, 2), T), 64, 0, stream>>>(M, G);
+    if (NB == 160) k_Phi0<160><<<dim3(blocks(N, 5), T), 160, 0, stream>>>(M, G);
+    else if (NB == 128) k_Phi0<128><<<dim3(blocks(N, 4), T), 128, 0, stream>>>(M, G);
+    else if (NB == 64) k_Phi0<64><<<dim3(blocks(N, 2), T), 64, 0, stream>>>(M, G);
     else if (NB == 96) k_Phi0<96><<<dim3(blocks(N, 3), T), 96, 0, stream>>>(M, G);
     else k_Phi0<32><<<dim3(N, T), 32, 0, stream>>>(M, G);
     for (int l = 0; l < 4; ++l)
         for (const auto& [b, e, t] : segments) {
             const long r0 = (long)N*l*l + (long)b*(2*l+1);
-            gemm(false, (e - b)*(2*l+1), Sh::width(l), K0, G.Phi0 + r0*K0, K0, Q, q_off<Sh>(t, l, K0),
+            gemm(false, (e - b)*(2*l+1), Sh::width(l), K0, G.Phi0 + r0*K0, K0, Q, q_off<Sh>(agnostic_Q ? 0 : t, l, K0),
                  G.A0 + a_off<Sh>(l, r0, N), Sh::width(l), 0);
         }
     products();
@@ -1359,18 +1485,25 @@ void MACEFoundationCuda<Precision, mixed>::compute_first_layer(
     // H1
     // H^{(1)}_{i,klm} = \sum_{k'} w_{kl,k'} M^{(0)}_{i,k'lm} + \delta_{l0} b^{(1)}_{a_i,k}
     for (int L = 0; L <= Sh::L_max; ++L)
-        gemm(false, N*(2*L+1), C, CN, G.M0 + (long)N*L*L*CN, CN, H1_weights, (long)L*CN*C, G.H1 + (long)NR*L*L*C, C, 1);
+        gemm(false, N*(2*L+1), C, CN, G.M0 + (long)N*L*L*CN, CN, layers[1].H_weights, (long)L*CN*C,
+             G.H1 + (long)NR*L*L*C, C, 1);
     products();
     if (M.H1_bias) k_h1_bias<Sh><<<blocks((long)N*C, 256), 256, 0, stream>>>(M, G);
 }
 
 template <class Precision, bool mixed>
 template <class Sh>
-void MACEFoundationCuda<Precision, mixed>::compute_second_layer(
-    const Model<Precision>& M, const Graph<Precision>& G)
+void MACEFoundationCuda<Precision, mixed>::compute_layer(
+    const int t, const Model<Precision>& M0, const Graph<Precision>& G0)
 {
+    Model<Precision> M = M0;
+    Graph<Precision> G = G0;
+    bind(std::max(t, 1), M, G);
+    if (t == 0) return compute_first_layer<Sh>(M, G);
     constexpr int C = Sh::C;
     constexpr int CN = Sh::CN;
+    Layer& ly = layers[t];
+    if (M.amax) CHECK(cudaMemsetAsync(amax, 0, 16*sizeof(unsigned), stream));
 
     // A1 scaling
     // s^{(1)}_i = 1 + \sum_j \rho^{(1)}_{a_ia_j}(r_{ij}),  \tilde{A}^{(1)}_{i,klm} = A^{(1)}_{i,klm} / s^{(1)}_i
@@ -1387,7 +1520,7 @@ void MACEFoundationCuda<Precision, mixed>::compute_second_layer(
     // A^{(1)}_{i,klm} = \sum_{k'\eta'} w_{kl,k'\eta'} \Phi^{(1)}_{i,k'lm\eta'}
     for (int l = 0; l < 4; ++l)
         gemm(false, N*(2*l+1), Sh::width(l), Sh::num_e(l)*C, G.Phi1 + (long)N*Sh::lme_offset(l)*C, Sh::num_e(l)*C,
-             A1_weights, A1_weights_offset[l],
+             ly.A_weights, ly.A_weights_offset[l],
              G.A1 + a_off<Sh>(l, (long)N*l*l, N), Sh::width(l), 2);
     if constexpr (not Sh::gated) products();
 
@@ -1399,26 +1532,57 @@ void MACEFoundationCuda<Precision, mixed>::compute_second_layer(
             k_amax<<<std::min(432, blocks((long)N*Sh::num_LM*C, 512)), 512, 0, stream>>>(M, G.H1,
                     (long)NR*Sh::num_LM*C, 8);
         for (int L = 0; L <= Sh::L_max; ++L)
-            gemm(false, N*(2*L+1), Sh::width(L), C, G.H1 + (long)NR*L*L*C, C, residual_1_weights, r_off<Sh>(L),
+            gemm(false, N*(2*L+1), Sh::width(L), C, G.H1 + (long)NR*L*L*C, C, ly.residual_weights, r_off<Sh>(L),
                  G.B1 + a_off<Sh>(L, (long)N*L*L, N), Sh::width(L), 8);
         products();
         k_gate<Sh, 1><<<N, CN, 0, stream>>>(M, G);
         for (int l = 0; l < 4; ++l)
-            gemm(false, N*(2*l+1), CN, CN, G.Tg + (long)N*l*l*CN, CN, linear_2_1, (long)l*CN*CN,
+            gemm(false, N*(2*l+1), CN, CN, G.Tg + (long)N*l*l*CN, CN, ly.linear_2, (long)l*CN*CN,
                  G.X1 + (long)N*l*l*CN, CN, 7);
         products();
     }
 
     // M1
     // M^{(1)}_{i,k} = \sum_{\nu\mathbf{l}'\mathbf{m}'} w_{a_ik,\nu\mathbf{l}'\mathbf{m}'} \prod_{\xi=1}^{\nu} \tilde{A}^{(1)}_{i,kl'_\xi m'_\xi},  X^{(1)} for \tilde{A}^{(1)} if gated
-    k_M<Sh, 1><<<N, CN, 0, stream>>>(M, G);
+    if (t + 1 == Sh::layers) {
+        k_M<Sh, 1><<<N, CN, 0, stream>>>(M, G);
+        return;
+    }
+    Model<Precision> Mp = M;
+    Graph<Precision> Gp = G;
+    bind(t, Mp, Gp, true);
+    k_M<Sh, 0><<<N, CN, 0, stream>>>(Mp, Gp);
+
+    // H^{(t+1)}_{i,klm} = \sum_{k'} w_{kl,k'} M^{(t)}_{i,k'lm} + \sum_{k'} w'_{kl,k'} M^{(0)}_{i,k'lm} + \delta_{l0} b^{(t+1)}_{a_i,k}
+    Layer& nx = layers[t + 1];
+    for (int L = 0; L <= Sh::L_max; ++L)
+        gemm(false, N*(2*L+1), C, CN, ly.M + (long)N*L*L*CN, CN, nx.H_weights, (long)L*CN*C, nx.H + (long)NR*L*L*C, C,
+             1);
+    products();
+    if (M.amax)
+        k_amax<<<std::min(432, blocks((long)N*Sh::num_LM*CN, 512)), 512, 0, stream>>>(M, G.M0,
+                (long)N*Sh::num_LM*CN, 12);
+    for (int L = 0; L <= Sh::L_max; ++L)
+        gemm(false, N*(2*L+1), C, CN, G.M0 + (long)N*L*L*CN, CN, nx.H_weights_for_M0, (long)L*CN*C,
+             ly.M_adj + (long)N*L*L*C, C, 12);
+    products();
+    for (int L = 0; L <= Sh::L_max; ++L)
+        k_add<<<blocks((long)N*(2*L+1)*C, 256), 256, 0, stream>>>(nx.H + (long)NR*L*L*C, ly.M_adj + (long)N*L*L*C,
+                                                                   (long)N*(2*L+1)*C);
+    Model<Precision> Mn = M;
+    Graph<Precision> Gn = G;
+    bind(t + 1, Mn, Gn);
+    if (Mn.H1_bias) k_h1_bias<Sh><<<blocks((long)N*C, 256), 256, 0, stream>>>(Mn, Gn);
 }
 
 template <class Precision, bool mixed>
 template <class Sh>
 void MACEFoundationCuda<Precision, mixed>::compute_readouts(
-    const Model<Precision>& M, const Graph<Precision>& G)
+    const Model<Precision>& M0, const Graph<Precision>& G0)
 {
+    Model<Precision> M = M0;
+    Graph<Precision> G = G0;
+    bind(Sh::layers - 1, M, G);
     // ZBL
     // E_i += \frac{1}{2} \sum_j V^{\mathrm{ZBL}}_{Z_iZ_j}(r_{ij})
     // \mathbf{F}_{ij} -= \frac{1}{2} \partial_r V^{\mathrm{ZBL}}_{Z_iZ_j}(r_{ij}) \hat{\mathbf{r}}_{ij}
@@ -1437,15 +1601,37 @@ void MACEFoundationCuda<Precision, mixed>::compute_readouts(
 
 template <class Precision, bool mixed>
 template <class Sh>
-void MACEFoundationCuda<Precision, mixed>::reverse_second_layer(
-    const Model<Precision>& M, const Graph<Precision>& G)
+void MACEFoundationCuda<Precision, mixed>::reverse_layer(
+    const int t, const Model<Precision>& M0, const Graph<Precision>& G0)
 {
+    Model<Precision> M = M0;
+    Graph<Precision> G = G0;
+    bind(std::max(t, 1), M, G);
+    if (M.amax) CHECK(cudaMemsetAsync(amax, 0, 16*sizeof(unsigned), stream));
+    if (t == 0) return reverse_first_layer<Sh>(M, G);
     constexpr int C = Sh::C;
     constexpr int CN = Sh::CN;
+    Layer& ly = layers[t];
+    const bool last = t + 1 == Sh::layers;
     // M1
     // \bar{\tilde{A}}^{(1)}_{i,klm} = \bar{M}^{(1)}_{i,k} \partial M^{(1)}_{i,k} / \partial \tilde{A}^{(1)}_{i,klm},  \bar{X}^{(1)} for \bar{\tilde{A}}^{(1)} if gated
     // \bar{A}^{(1)}_{i,klm} = \bar{\tilde{A}}^{(1)}_{i,klm} / s^{(1)}_i,  d^{(1)}_i = \sum_{klm} \bar{\tilde{A}}^{(1)}_{i,klm} \tilde{A}^{(1)}_{i,klm} / s^{(1)}_i
-    k_M_reverse<Sh, 1><<<N, CN, 0, stream>>>(M, G);
+    if (last) k_M_reverse<Sh, 1><<<N, CN, 0, stream>>>(M, G);
+    else {
+        // \bar{M}^{(t)}_{i,k'lm} = \sum_k w_{kl,k'} \bar{H}^{(t+1)}_{i,klm}
+        Layer& nx = layers[t + 1];
+        if (M.amax)
+            k_amax<<<std::min(432, blocks((long)NR*Sh::num_LM*C, 512)), 512, 0, stream>>>(M, nx.H_adj.p,
+                    (long)NR*Sh::num_LM*C, 4);
+        for (int L = 0; L <= Sh::L_max; ++L)
+            gemm(true, N*(2*L+1), CN, C, nx.H_adj + (long)NR*L*L*C, C, nx.H_weights, (long)L*CN*C,
+                 ly.M_adj + (long)N*L*L*CN, CN, 4);
+        products();
+        Model<Precision> Mp = M;
+        Graph<Precision> Gp = G;
+        bind(t, Mp, Gp, true);
+        k_M_reverse<Sh, 0><<<N, CN, 0, stream>>>(Mp, Gp);
+    }
 
     CHECK(cudaMemsetAsync(G.H1_adj, 0, (size_t)NR*Sh::num_LM*C*sizeof(Precision), stream));
 
@@ -1455,21 +1641,21 @@ void MACEFoundationCuda<Precision, mixed>::reverse_second_layer(
     // \bar{A}^{(1)}_{i,klm} = \bar{G}_{i,klm} / s^{(1)}_i,  d^{(1)}_i = \sum_{klm} \bar{G}_{i,klm} \tilde{A}^{(1)}_{i,klm} / s^{(1)}_i,  \bar{H}^{(1)}_{i,k'lm} = \sum_k w_{kl,k'} \bar{G}_{i,klm}
     if constexpr (Sh::gated) {
         for (int l = 0; l < 4; ++l)
-            gemm(true, N*(2*l+1), CN, CN, G.X_adj + (long)N*l*l*CN, CN, linear_2_1, (long)l*CN*CN,
-                 G.T_adj + (long)N*l*l*CN, CN, 9);
+            gemm(true, N*(2*l+1), CN, CN, G.X_adj + (long)N*l*l*CN, CN, ly.linear_2, (long)l*CN*CN,
+                 G.T_adj + (long)N*l*l*CN, CN, last ? 9 : 10);
         products();
         k_gate_reverse<Sh, 1><<<N, CN, 0, stream>>>(M, G);
         for (int L = 0; L <= Sh::L_max; ++L)
             gemm(true, N*(2*L+1), C, Sh::width(L), G.B1_adj + a_off<Sh>(L, (long)N*L*L, N), Sh::width(L),
-                 residual_1_weights, r_off<Sh>(L), G.H1_adj + (long)NR*L*L*C, C, 11);
+                 ly.residual_weights, r_off<Sh>(L), G.H1_adj + (long)NR*L*L*C, C, 11);
     }
 
     // A1
     // \bar{\Phi}^{(1)}_{i,k'lm\eta'} = \sum_k w_{kl,k'\eta'} \bar{A}^{(1)}_{i,klm}
     for (int l = 0; l < 4; ++l)
         gemm(true, N*(2*l+1), Sh::num_e(l)*C, Sh::width(l), G.A1_adj + a_off<Sh>(l, (long)N*l*l, N), Sh::width(l),
-             A1_weights, A1_weights_offset[l],
-             G.dPhi1 + (long)N*Sh::lme_offset(l)*C, Sh::num_e(l)*C, 3);
+             ly.A_weights, ly.A_weights_offset[l],
+             G.dPhi1 + (long)N*Sh::lme_offset(l)*C, Sh::num_e(l)*C, Sh::gated or last ? 3 : 5);
     products();
 
     // Phi1
@@ -1478,6 +1664,7 @@ void MACEFoundationCuda<Precision, mixed>::reverse_second_layer(
     const int split = std::clamp(16*num_sms/std::max(N*groups<Sh>, 1), 1, 4);
     if (M.R1h) k_Phi1_reverse<Sh, true><<<dim3(N, groups<Sh>, split), C, 0, stream>>>(M, G);
     else k_Phi1_reverse<Sh, false><<<dim3(N, groups<Sh>, split), C, 0, stream>>>(M, G);
+    if (not last and M.A1_splines) k_scale1_reverse<<<blocks(N, WARPS), 32*WARPS, 0, stream>>>(M, G);
 }
 
 template <class Precision, bool mixed>
@@ -1495,9 +1682,20 @@ void MACEFoundationCuda<Precision, mixed>::reverse_first_layer(
         k_amax<<<std::min(432, blocks((long)NR*Sh::num_LM*C, 512)), 512, 0, stream>>>(M, G.H1_adj,
                 (long)NR*Sh::num_LM*C, 4);
     for (int L = 0; L <= Sh::L_max; ++L)
-        gemm(true, N*(2*L+1), CN, C, G.H1_adj + (long)NR*L*L*C, C, H1_weights, (long)L*CN*C,
+        gemm(true, N*(2*L+1), CN, C, G.H1_adj + (long)NR*L*L*C, C, layers[1].H_weights, (long)L*CN*C,
              G.M0_adj + (long)N*L*L*CN, CN, 4);
     products();
+    for (int u = 2; u < Sh::layers; ++u) {
+        if (M.amax)
+            k_amax<<<std::min(432, blocks((long)NR*Sh::num_LM*C, 512)), 512, 0, stream>>>(M, layers[u].H_adj.p,
+                    (long)NR*Sh::num_LM*C, 12);
+        for (int L = 0; L <= Sh::L_max; ++L)
+            gemm(true, N*(2*L+1), CN, C, layers[u].H_adj + (long)NR*L*L*C, C, layers[u].H_weights_for_M0,
+                 (long)L*CN*C, layers[1].M_adj + (long)N*L*L*CN, CN, 12);
+        products();
+        k_add<<<blocks((long)N*Sh::num_LM*CN, 256), 256, 0, stream>>>(G.M0_adj, layers[1].M_adj.p,
+                                                                     (long)N*Sh::num_LM*CN);
+    }
 
     // M0
     // \bar{\tilde{A}}^{(0)}_{i,klm} = \sum_{l'm'} \bar{M}^{(0)}_{i,kl'm'} \partial M^{(0)}_{i,kl'm'} / \partial \tilde{A}^{(0)}_{i,klm},  \bar{X}^{(0)} for \bar{\tilde{A}}^{(0)} if gated
@@ -1505,7 +1703,7 @@ void MACEFoundationCuda<Precision, mixed>::reverse_first_layer(
     k_M_reverse<Sh, 0><<<N, CN, 0, stream>>>(M, G);
 
     // gate
-    // \bar{T}_{i,k'lm} = \sum_k w_{l,kk'} \bar{X}^{(0)}_{i,klm},  \bar{G} as in reverse_second_layer
+    // \bar{T}_{i,k'lm} = \sum_k w_{l,kk'} \bar{X}^{(0)}_{i,klm},  \bar{G} as in reverse_layer
     // \bar{A}^{(0)}_{i,klm} = \bar{G}_{i,klm} / s^{(0)}_i,  d^{(0)}_i = \sum_{klm} \bar{G}_{i,klm} \tilde{A}^{(0)}_{i,klm} / s^{(0)}_i
     if constexpr (Sh::gated) {
         for (int l = 0; l < 4; ++l)
@@ -1522,10 +1720,12 @@ void MACEFoundationCuda<Precision, mixed>::reverse_first_layer(
         for (const auto& [b, e, t] : segments) {
             const long r0 = (long)N*l*l + (long)b*(2*l+1);
             gemm(true, (e - b)*(2*l+1), K0, Sh::width(l), G.A0_adj + a_off<Sh>(l, r0, N), Sh::width(l), Q,
-                 q_off<Sh>(t, l, K0), G.Phi0_adj + r0*K0, K0, 5);
+                 q_off<Sh>(agnostic_Q ? 0 : t, l, K0), G.Phi0_adj + r0*K0, K0, 5);
         }
     products();
-    if (NB == 64) k_Phi0_reverse<64><<<dim3(N, T), 128, 0, stream>>>(M, G);
+    if (NB == 160) k_Phi0_reverse<160><<<dim3(N, T), 320, 0, stream>>>(M, G);
+    else if (NB == 128) k_Phi0_reverse<128><<<dim3(N, T), 256, 0, stream>>>(M, G);
+    else if (NB == 64) k_Phi0_reverse<64><<<dim3(N, T), 128, 0, stream>>>(M, G);
     else if (NB == 96) k_Phi0_reverse<96><<<dim3(N, T), 192, 0, stream>>>(M, G);
     else k_Phi0_reverse<32><<<dim3(N, T), 64, 0, stream>>>(M, G);
 }
@@ -1631,13 +1831,19 @@ void MACEFoundationCuda<Precision, mixed>::load(const std::string& filename, con
     atomic_numbers = js.at("atomic_numbers").get<std::vector<int>>();
     num_channels_node = js.contains("num_channels_node") ? js.at("num_channels_node").get<int>() : num_channels;
     ordered = js.contains("ordered_pairs") and js.at("ordered_pairs").get<bool>();
+    num_channels_0 = js.value("num_channels_0", num_channels);
+    num_layers = js.value("num_layers", 2);
     const int C = num_channels;
     const int CN = num_channels_node;
+    const int C0 = num_channels_0;
     int num_paths = 0;
     int num_e[4] = {};
     int width[4] = {};
     if (js.at("l_max") != 3 or not with_preset(C, L_max, CN, [&](auto s) {
                 using Sh = decltype(s);
+                if (Sh::layers != num_layers)
+                    throw std::runtime_error(prefix + "the model has " + std::to_string(num_layers)
+                                             + " layers, but its preset has " + std::to_string(Sh::layers));
                 {
                     const auto l = js.at("Phi1_l").get<std::vector<int>>();
                     const auto spec = js.at("Phi1_spec").get<std::vector<std::array<int, 3>>>();
@@ -1664,7 +1870,10 @@ void MACEFoundationCuda<Precision, mixed>::load(const std::string& filename, con
                             same = m[e] == std::array<int, 3>{T::m[e].o, T::m[e].q, T::m[e].n};
                         return same;
                     };
-                    if (not same or not contraction("0", Sh{}) or not contraction("1", Tables<0>{}))
+                    same = same and contraction("0", Sh{})
+                           and contraction(std::to_string(num_layers - 1), typename Sh::Last{});
+                    for (int t = 1; t + 1 < num_layers; ++t) same = same and contraction(std::to_string(t), Sh{});
+                    if (not same)
                         throw std::runtime_error(prefix + "the model's tensor products differ "
                                                           "from those of its preset");
                 }
@@ -1682,26 +1891,59 @@ void MACEFoundationCuda<Precision, mixed>::load(const std::string& filename, con
     const int T = num_elements;
     const int P = ordered ? T*T : T*(T + 1)/2;
     NB = (js.at("first_layer_basis_size").get<int>() + 31)/32*32;
-    if (NB > 96)
-        throw std::runtime_error(prefix + "first-layer bases of more than 96 functions are not supported, "
+    if (NB > 160)
+        throw std::runtime_error(prefix + "first-layer bases of more than 160 functions are not supported, "
                                           "and the extractor could not compress this one within the spline error");
     K0 = T*NB;
-    K = int(js.at("radial_spline_values_0")[0][0].size()) - 1;
+    K = int(js.at("first_layer_values")[0][0].size()) - 1;
     r_min = js.at("radial_spline_r_min");
     h = (r_cut - r_min)/K;
+    auto rows_of = [&](const std::string& key, int p) {
+        Matrix m;
+        for (const auto& f : js.at(key)[p]) for (const auto& v : f) m.push_back(v.template get<double>());
+        return m;
+    };
+    auto flatten = [](const json& j) {
+        std::vector<double> v;
+        for (const auto& r : j)
+            if (r.is_array()) for (const auto& x : r) v.push_back(x.get<double>());
+            else v.push_back(r.get<double>());
+        return v;
+    };
 
-    {
-        std::vector<Precision> table((long)P*K*4*num_paths*C);
-        const auto& values = js.at("radial_spline_values_1");
-        const auto& derivs = js.at("radial_spline_derivs_1");
-        for (int p = 0; p < P; ++p)
-            for (int f = 0; f < num_paths*C; ++f)
-                spline(values[p][f].get<std::vector<double>>(), derivs[p][f].get<std::vector<double>>(), h,
-                       num_paths*C, f,
-                                table.data() + (long)p*K*4*num_paths*C);
-        if (not mixed) R1.upload(table, 0);
+    for (int t = 1; t < num_layers; ++t) {
+        Layer& ly = layers[t];
+        const std::string n = std::to_string(t);
+        const long F = (long)num_paths*C;
+        std::vector<Precision> table((long)P*K*4*F);
+        if (js.contains("radial_spline_values_" + n)) {
+            const auto& values = js.at("radial_spline_values_" + n);
+            const auto& derivs = js.at("radial_spline_derivs_" + n);
+            for (int p = 0; p < P; ++p)
+                for (int f = 0; f < F; ++f)
+                    spline(values[p][f].get<std::vector<double>>(), derivs[p][f].get<std::vector<double>>(), h, F, f,
+                           table.data() + (long)p*K*4*F);
+        } else {
+            const auto W = js.at("radial_hidden_weights_" + n).get<std::vector<double>>();
+            const long nh = long(W.size())/F;
+            const int S = K + 1;
+            for (int p = 0; p < P; ++p) {
+                const Matrix hv = rows_of("radial_hidden_values_" + n, p);
+                const Matrix hd = rows_of("radial_hidden_derivs_" + n, p);
+                parallel_for(F, [&](long f) {
+                    std::vector<double> v(S, 0.0);
+                    std::vector<double> d(S, 0.0);
+                    for (long q = 0; q < nh; ++q)
+                        for (int c = 0; c < S; ++c) {
+                            v[c] += W[f*nh + q]*hv[q*S + c];
+                            d[c] += W[f*nh + q]*hd[q*S + c];
+                        }
+                    spline(v, d, h, F, f, table.data() + (long)p*K*4*F);
+                });
+            }
+        }
+        if (not mixed) ly.R.upload(table, 0);
         else {
-            const long F = num_paths*C;
             const long B = (long)P*K;
             std::vector<Precision> c01(B*2*F);
             std::vector<__half2> c23(B*F);
@@ -1714,49 +1956,51 @@ void MACEFoundationCuda<Precision, mixed>::load(const std::string& filename, con
                     c01[(b*2 + 1)*F + f] = c[F];
                     c23[b*F + f] = __floats2half2_rn(c[2*F], c[3*F]);
                 }
-            R1.upload(c01, 0);
-            R1h.upload(c23, 0);
+            ly.R.upload(c01, 0);
+            ly.Rh.upload(c23, 0);
         }
 
         std::vector<Precision> w1;
         std::vector<std::array<long, 3>> blocks;
-        A1_weights_offset.clear();
+        ly.A_weights_offset.clear();
         for (int L = 0; L < 4; ++L) {
-            A1_weights_offset.push_back(long(w1.size()));
+            ly.A_weights_offset.push_back(long(w1.size()));
             blocks.push_back({long(w1.size()), long(num_e[L])*C, width[L]});
-            const auto w = js.at("A1_weights")[L].get<std::vector<double>>();
-            if (long(w.size()) != long(num_e[L])*C*width[L]) throw std::runtime_error(prefix + "unexpected A1 weights");
+            const auto w = js.at("A" + n + "_weights")[L].get<std::vector<double>>();
+            if (long(w.size()) != long(num_e[L])*C*width[L])
+                throw std::runtime_error(prefix + "unexpected A" + n + " weights");
             for (double v : w) w1.push_back(Precision(v));
         }
-        set_weight(A1_weights, w1, blocks);
+        set_weight(ly.A_weights, w1, blocks);
     }
 
+    bool compressed;
     {
         const int S = K + 1;
         const int nb = js.at("first_layer_basis_size");
         const int widths = width[0] + width[1] + width[2] + width[3];
-        const auto H0 = js.at("H0_weights").get<Matrix>();
-        const auto U = js.at("first_layer_weights").get<Matrix>();
+        first_U = js.at("first_layer_weights").get<Matrix>();
         const auto A0w = js.at("A0_weights").get<std::vector<std::vector<Matrix>>>();
-        const int N = int(U.size())/(4*C);
-        auto table = [&](const char* key, int p) {
-            Matrix m;
-            for (const auto& f : js.at(key)[p]) for (const auto& v : f) m.push_back(v.template get<double>());
-            return m;
-        };
+        const int N = int(first_U.size())/(4*C0);
+        compressed = nb < N;
+        agnostic_Q = A0w.size() == 1 and not compressed;
+        first_nb = nb;
+        std::copy_n(width, 4, first_width);
+        first_A0w.clear();
+        for (const auto& a : A0w) for (const auto& l : a) first_A0w.insert(first_A0w.end(), l.begin(), l.end());
         std::vector<Precision> host_basis((long)T*T*K*4*NB, 0.f);
-        std::vector<Precision> q((long)T*widths*K0, 0.f);
+        std::vector<Precision> q;
+        if (compressed) q.assign((long)T*widths*K0, 0.f);
         for (int a = 0; a < T; ++a)
             for (int b = 0; b < T; ++b) {
                 const int p = ordered ? a*T + b : std::min(a, b)*(2*T - std::min(a, b) - 1)/2 + std::max(a, b);
-                Matrix V = table("first_layer_values", p);
-                Matrix D = table("first_layer_derivs", p);
-                Matrix map((long)widths*nb, 0.0);
-                if (nb < N) {
+                Matrix V = rows_of("first_layer_values", p);
+                Matrix D = rows_of("first_layer_derivs", p);
+                if (compressed) {
                     const Matrix B = js.at("first_layer_basis")[a*T + b].get<Matrix>();
                     const Matrix V0 = V;
                     const Matrix D0 = D;
-                    map = js.at("first_layer_map")[a*T + b].get<Matrix>();
+                    const Matrix map = js.at("first_layer_map")[a*T + b].get<Matrix>();
                     for (int r = 0; r < nb; ++r)
                         for (int c = 0; c < S; ++c) {
                             double v = 0;
@@ -1768,30 +2012,24 @@ void MACEFoundationCuda<Precision, mixed>::load(const std::string& filename, con
                             V[(long)r*S + c] = v;
                             D[(long)r*S + c] = d;
                         }
-                } else
                     for (int l = 0, o = 0; l < 4; o += width[l++])
-                        for (int kp = 0; kp < C; ++kp) {
-                            const double* u = &U[((long)l*C + kp)*N];
-                            for (int k = 0; k < width[l]; ++k) {
-                                const double c = A0w[a][l][(long)kp*width[l] + k]*H0[b*C + kp];
-                                for (int n = 0; n < N; ++n) map[((long)o + k)*nb + n] += c*u[n];
-                            }
-                        }
+                        for (int n = 0; n < nb; ++n)
+                            for (int k = 0; k < width[l]; ++k)
+                                q[((long)a*widths + o)*K0 + ((long)b*NB + n)*width[l] + k] =
+                                    Precision(map[((long)o + k)*nb + n]);
+                }
                 Precision* tab = host_basis.data() + (long)(a*T + b)*K*4*NB;
                 for (int n = 0; n < nb; ++n)
                     spline(Matrix(V.begin() + n*S, V.begin() + (n + 1)*S),
                            Matrix(D.begin() + n*S, D.begin() + (n + 1)*S), h, NB, n, tab);
-                for (int l = 0, o = 0; l < 4; o += width[l++])
-                    for (int n = 0; n < nb; ++n)
-                        for (int k = 0; k < width[l]; ++k)
-                            q[((long)a*widths + o)*K0 + ((long)b*NB + n)*width[l] + k] =
-                                Precision(map[((long)o + k)*nb + n]);
             }
         basis.upload(host_basis, 0);
-        std::vector<std::array<long, 3>> blocks;
-        for (long a = 0, o = 0; a < T; ++a)
-            for (int l = 0; l < 4; o += (long)K0*width[l++]) blocks.push_back({o, K0, width[l]});
-        set_weight(Q, q, blocks);
+        if (compressed) {
+            std::vector<std::array<long, 3>> blocks;
+            for (long a = 0, o = 0; a < T; ++a)
+                for (int l = 0; l < 4; o += (long)K0*width[l++]) blocks.push_back({o, K0, width[l]});
+            set_weight(Q, q, blocks);
+        }
     }
 
     auto scale = [&](const std::string& key, Buffer<Precision>& buf) {
@@ -1804,59 +2042,58 @@ void MACEFoundationCuda<Precision, mixed>::load(const std::string& filename, con
         for (int p = 0; p < P; ++p) spline(v[p], d[p], h, 1, 0, table.data() + (long)p*K*4);
         buf.upload(table, 0);
     };
-    scale("A0", A0_splines);
-    scale("A1", A1_splines);
-
     auto contraction = [&](const std::string& l, Buffer<Precision>& buf) {
         std::vector<Precision> w;
         for (const auto& a : js.at("M" + l + "_weights"))
             for (const auto& e : a) for (const auto& x : e) w.push_back(x.template get<Precision>());
         buf.upload(w, 0);
     };
+    scale("A0", A0_splines);
     contraction("0", M0_weights);
-    contraction("1", M1_weights);
+    for (int t = 1; t < num_layers; ++t) {
+        scale("A" + std::to_string(t), layers[t].A_splines);
+        contraction(std::to_string(t), layers[t].M_weights);
+    }
 
     {
-        std::vector<Precision> wh1;
-        for (double v : js.at("H1_weights").get<std::vector<double>>()) wh1.push_back(Precision(v));
         std::vector<std::array<long, 3>> blocks;
         for (long L = 0; L <= L_max; ++L) blocks.push_back({L*CN*C, CN, C});
-        set_weight(H1_weights, wh1, blocks);
-        const auto wh = js.at("H2_weights_for_M0").get<std::vector<std::vector<double>>>();
-        const auto wm = js.at("H2_weights_for_M1").get<std::vector<double>>();
-        const auto r1 = js.at("readout_2_weights_1").get<std::vector<double>>();
-        if (r1.size() != 16*CN) throw std::runtime_error(prefix + "readout 2 must have 16 hidden units");
-        std::vector<Precision> fh((long)T*16*CN), fm(16*CN), rb(16*T);
-        for (int hh = 0; hh < 16; ++hh)
-            for (int k = 0; k < CN; ++k) {
-                for (int t = 0; t < T; ++t) {
-                    double s = 0;
-                    for (int kp = 0; kp < CN; ++kp) s += wh[t][k*CN + kp]*r1[hh*CN + kp];
-                    fh[((long)t*16 + hh)*CN + k] = Precision(s);
-                }
-                double s = 0;
-                for (int kp = 0; kp < CN; ++kp) s += wm[k*CN + kp]*r1[hh*CN + kp];
-                fm[hh*CN + k] = Precision(s);
-            }
-        if (js.contains("H2_bias")) {
-            const auto hb = js.at("H2_bias").get<std::vector<std::vector<double>>>();
-            for (int t = 0; t < T; ++t)
-                for (int hh = 0; hh < 16; ++hh) {
-                    double s = 0;
-                    for (int kp = 0; kp < CN; ++kp) s += hb[t][kp]*r1[hh*CN + kp];
-                    rb[t*16 + hh] = Precision(s);
-                }
+        set_weight(layers[1].H_weights, js.at("H1_weights").get<std::vector<Precision>>(), blocks);
+        if (num_layers > 2) {
+            set_weight(layers[2].H_weights, js.at("H2_input_weights_for_M1").get<std::vector<Precision>>(), blocks);
+            set_weight(layers[2].H_weights_for_M0, js.at("H2_input_weights_for_M0").get<std::vector<Precision>>(),
+                       blocks);
         }
-        z_weights_for_M0.upload(fh, 0);
-        z_weights_for_M1.upload(fm, 0);
-        z_bias.upload(rb, 0);
-        std::vector<Precision> r1w, r2w;
-        for (double v : js.at("readout_1_weights_for_M0").get<std::vector<double>>()) r1w.push_back(Precision(v));
-        for (double v : js.at("readout_2_weights_2").get<std::vector<double>>()) r2w.push_back(Precision(v));
-        readout_1_weights_for_M0.upload(r1w, 0);
-        readout_2_weights_2.upload(r2w, 0);
+        readout_2_weights_1 = js.at("readout_2_weights_1").get<std::vector<double>>();
+        const auto& r1 = readout_2_weights_1;
+        if (r1.size() != 16*CN) throw std::runtime_error(prefix + "readout 2 must have 16 hidden units");
+        for (int t = 0; t < num_layers; ++t) {
+            const auto& wj = js.at("H" + std::to_string(num_layers) + "_weights_for_M" + std::to_string(t));
+            const int copies = t == 0 ? T : 1;
+            std::vector<Precision> fh((long)copies*16*CN);
+            for (int c = 0; c < copies; ++c) {
+                const auto wh = (t == 0 ? wj[wj.size() == 1 ? 0 : c] : wj).get<std::vector<double>>();
+                for (int hh = 0; hh < 16; ++hh)
+                    for (int k = 0; k < CN; ++k) {
+                        double s = 0;
+                        for (int kp = 0; kp < CN; ++kp) s += wh[k*CN + kp]*r1[hh*CN + kp];
+                        fh[((long)c*16 + hh)*CN + k] = Precision(s);
+                    }
+            }
+            (t == 0 ? z_weights_for_M0 : layers[t].z_weights).upload(fh, 0);
+        }
+        z_bias.upload(std::vector<Precision>(16*T, 0.f), 0);
+        readout_1_weights_for_M0.upload(js.at("readout_1_weights_for_M0").get<std::vector<Precision>>(), 0);
+        readout_2_weights_2.upload(js.at("readout_2_weights_2").get<std::vector<Precision>>(), 0);
+        if (js.contains("readout_2_weights_mid")) {
+            const auto wm = js.at("readout_2_weights_mid").get<std::vector<Precision>>();
+            const auto bm = js.at("readout_2_bias_mid").get<std::vector<Precision>>();
+            if (wm.size() != 16*16 or bm.size() != 16)
+                throw std::runtime_error(prefix + "the middle layer of readout 2 must have 16 units");
+            readout_2_weights_mid.upload(wm, 0);
+            readout_2_bias_mid.upload(bm, 0);
+        }
         readout_2_scale_factor = js.at("readout_2_scale_factor").get<Precision>();
-        atomic_energies.upload(js.at("atomic_energies").get<std::vector<double>>(), 0);
     }
 
     if (gated) {
@@ -1865,20 +2102,37 @@ void MACEFoundationCuda<Precision, mixed>::load(const std::string& filename, con
             for (const auto& r : j) for (const auto& x : r) v.push_back(x.get<Precision>());
             return v;
         };
-        residual_0.upload(flat(js.at("residual_0")), 0);
         std::vector<std::array<long, 3>> blocks;
         for (long l = 0; l < 4; ++l) blocks.push_back({l*CN*CN, CN, CN});
         set_weight(linear_2_0, flat(js.at("linear_2_0")), blocks);
-        set_weight(linear_2_1, flat(js.at("linear_2_1")), blocks);
+        for (int t = 1; t < num_layers; ++t)
+            set_weight(layers[t].linear_2, flat(js.at("linear_2_" + std::to_string(t))), blocks);
         blocks.clear();
         for (long L = 0, o = 0; L <= L_max; o += (long)C*width[L++]) blocks.push_back({o, C, width[L]});
-        set_weight(residual_1_weights, js.at("residual_1_weights").get<std::vector<Precision>>(), blocks);
+        for (int t = 1; t < num_layers; ++t)
+            set_weight(layers[t].residual_weights,
+                       js.at("residual_" + std::to_string(t) + "_weights").get<std::vector<Precision>>(), blocks);
     }
 
-    if (js.contains("H1_bias")) {
-        std::vector<Precision> b;
-        for (const auto& r : js.at("H1_bias")) for (const auto& x : r) b.push_back(x.get<Precision>());
-        H1_bias.upload(b, 0);
+    const json maps = js.value("embedding_maps", json::object());
+    for (const std::string key : {"H0_weights", "residual_0", "H1_bias", "H2_input_bias", "H2_bias", "H3_bias",
+                                  "atomic_energies"}) {
+        if (not js.contains(key) or (key == "H0_weights" and compressed)) continue;
+        if (maps.contains(key)) constants.push_back({key, flatten(js.at(key)), flatten(maps.at(key))});
+        else set_constant(key, flatten(js.at(key)));
+    }
+    if (js.contains("embedding")) {
+        if (compressed)
+            throw std::runtime_error(prefix + "models with total charge and spin need an exact first-layer basis");
+        for (const auto& f : js.at("embedding").at("features"))
+            features.push_back({f.at("name").get<std::string>(), f.at("offset").get<long>(),
+                                long(f.at("weights").size()), flatten(f.at("weights"))});
+        projection = flatten(js.at("embedding").at("projection"));
+        set_charge_spin(0, 1);
+    }
+    if (features.empty()) {
+        first_U = std::vector<double>();
+        first_A0w = std::vector<double>();
     }
 
     has_zbl = js.at("has_zbl").get<bool>();
@@ -1902,7 +2156,7 @@ void MACEFoundationCuda<Precision, mixed>::load(const std::string& filename, con
     }
 
     if (fp16_gemms) {
-        amax.reserve(12);
+        amax.reserve(16);
         CHECK(cudaFuncSetAttribute(k_gemm<128, 128, 4, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                    gemm_smem<128, 128>));
         CHECK(cudaFuncSetAttribute(k_gemm<128, 64, 4, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -1950,4 +2204,103 @@ void MACEFoundationCuda<Precision, mixed>::set_weight(Weight& W, const std::vect
     };
     halves(v, W.hi, W.lo);
     halves(t, W.thi, W.tlo);
+}
+
+template <class Precision, bool mixed>
+void MACEFoundationCuda<Precision, mixed>::build_Q(const std::vector<double>& H0)
+{
+    const int T = num_elements;
+    const int C0 = num_channels_0;
+    const int nb = first_nb;
+    const int TA = agnostic_Q ? 1 : T;
+    const int* width = first_width;
+    const int widths = width[0] + width[1] + width[2] + width[3];
+    std::vector<Precision> q((long)TA*widths*K0, 0.f);
+    parallel_for((long)TA*widths, [&](long r) {
+        const long a = r/widths;
+        int l = 0;
+        int o = 0;
+        while (r%widths >= o + width[l]) o += width[l++];
+        const int k = int(r%widths) - o;
+        const double* A0w = first_A0w.data() + a*C0*widths + (long)C0*o + k;
+        std::vector<double> map((long)T*nb, 0.0);
+        for (int kp = 0; kp < C0; ++kp) {
+            const double* u = &first_U[((long)l*C0 + kp)*nb];
+            for (int b = 0; b < T; ++b) {
+                const double c = A0w[(long)kp*width[l]]*H0[(long)b*C0 + kp];
+                for (int n = 0; n < nb; ++n) map[(long)b*nb + n] += c*u[n];
+            }
+        }
+        for (int b = 0; b < T; ++b)
+            for (int n = 0; n < nb; ++n)
+                q[(a*widths + o)*K0 + ((long)b*NB + n)*width[l] + k] = Precision(map[(long)b*nb + n]);
+    });
+    std::vector<std::array<long, 3>> blocks;
+    for (long a = 0, o = 0; a < TA; ++a)
+        for (int l = 0; l < 4; o += (long)K0*width[l++]) blocks.push_back({o, K0, width[l]});
+    set_weight(Q, q, blocks);
+}
+
+template <class Precision, bool mixed>
+void MACEFoundationCuda<Precision, mixed>::set_constant(const std::string& key, const std::vector<double>& v)
+{
+    const int T = num_elements;
+    const int CN = num_channels_node;
+    const std::vector<Precision> p(v.begin(), v.end());
+    if (key == "H0_weights") build_Q(v);
+    else if (key == "residual_0") residual_0.upload(p, 0);
+    else if (key == "H1_bias") layers[1].H_bias.upload(p, 0);
+    else if (key == "H2_input_bias") layers[2].H_bias.upload(p, 0);
+    else if (key == "atomic_energies") atomic_energies.upload(v, 0);
+    else if (key == "H" + std::to_string(num_layers) + "_bias") {
+        std::vector<Precision> z(16*T);
+        for (int t = 0; t < T; ++t)
+            for (int hh = 0; hh < 16; ++hh) {
+                double s = 0;
+                for (int kp = 0; kp < CN; ++kp) s += v[(long)t*CN + kp]*readout_2_weights_1[hh*CN + kp];
+                z[t*16 + hh] = Precision(s);
+            }
+        z_bias.upload(z, 0);
+    }
+}
+
+template <class Precision, bool mixed>
+void MACEFoundationCuda<Precision, mixed>::set_charge_spin(const double q, const double s)
+{
+    if (features.empty()) {
+        if (q != 0 or s != 1) throw std::runtime_error("the model has no total charge and spin embedding");
+        return;
+    }
+    std::vector<double> x;
+    for (const auto& f : features) {
+        const double v = f.name == "total_charge" ? q : s;
+        const std::string what = f.name == "total_charge" ? "total charge" : "spin multiplicity";
+        if (v != std::round(v)) throw std::runtime_error("the " + what + " must be a whole number");
+        const long i = std::lround(v) + f.offset;
+        if (i < 0 or i >= f.rows)
+            throw std::runtime_error("the model supports a " + what + " from " + std::to_string(-f.offset)
+                                     + " to " + std::to_string(f.rows - 1 - f.offset)
+                                     + ", not " + std::to_string(std::lround(v)));
+        const long cols = long(f.table.size())/f.rows;
+        x.insert(x.end(), f.table.begin() + i*cols, f.table.begin() + (i + 1)*cols);
+    }
+    const long X = long(x.size());
+    const long D = long(projection.size())/X;
+    std::vector<double> g(D);
+    for (long d = 0; d < D; ++d) {
+        double z = 0;
+        for (long j = 0; j < X; ++j) z += projection[d*X + j]*x[j];
+        g[d] = z/(1 + std::exp(-z));
+    }
+    if (stream) CHECK(cudaStreamSynchronize(stream));
+    for (const auto& c : constants) {
+        const long rows = long(c.map.size())/D;
+        std::vector<double> v = c.base;
+        for (long r = 0; r < rows; ++r) {
+            double z = 0;
+            for (long d = 0; d < D; ++d) z += c.map[r*D + d]*g[d];
+            for (long e = r; e < long(v.size()); e += rows) v[e] += z;
+        }
+        set_constant(c.key, v);
+    }
 }
