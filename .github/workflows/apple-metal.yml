@@ -40,7 +40,7 @@ jobs:
           uv venv
           uv pip install './symmetrix[test]' \
             -Ccmake.define.OpenMP_ROOT="$(brew --prefix libomp)" \
-            -Ccmake.define.CMAKE_INSTALL_RPATH="$(brew --prefix libomp)/lib" \
+            -Ccmake.define.CMAKE_INSTALL_RPATH="@loader_path/../torch/lib;$(brew --prefix libomp)/lib" \
             -Ccmake.define.SYMMETRIX_KOKKOS=OFF \
             -Ccmake.define.CMAKE_CUDA_COMPILER=OFF \
             -Ccmake.define.SYMMETRIX_ACCELERATE=ON \
@@ -58,6 +58,18 @@ jobs:
           fi
           python -m pytest -q \
             symmetrix/test/test_{cubic_spline,cubic_spline_set,multilayer_perceptron,multivariate_polynomial,tools,zbl}.py \
-            symmetrix/test/test_mace_foundation.py::test_neighbor_list \
-            symmetrix/test/test_mace_foundation_metal.py::test_metal_precision \
+            symmetrix/test/test_{mace,nequip}_foundation.py::test_neighbor_list \
+            symmetrix/test/test_mace_polar.py::test_rejects_unknown_device_and_dtype \
             symmetrix/test/test_metal_families.py::{test_metal_precision,test_invalid_foundation_skin,test_invalid_skin,test_polar_skin}
+      - name: Compare MACE-MP-0 with PyTorch on CPU and on Metal when available
+        env:
+          SYMMETRIX_MACE_MODEL: ${{ runner.temp }}/mace-mp-0-medium.model
+        run: |
+          source .venv/bin/activate
+          uv pip install torch==2.8.0 mace-torch==0.3.16 e3nn==0.4.4
+          curl --fail --location --retry 3 --proto '=https' \
+            https://github.com/ACEsuit/mace-foundations/releases/download/mace_mp_0/2023-12-03-mace-128-L1_epoch-199.model \
+            -o "$SYMMETRIX_MACE_MODEL"
+          echo "01bfe22100139f424713cf921144e5509cbe353d67aa9fa1be9c6e1e0ed35845  $SYMMETRIX_MACE_MODEL" | shasum -a 256 -c -
+          python -m pytest -q -rs -k 'not cuda' \
+            symmetrix/test/test_mace_foundation.py::{test_vs_pytorch,test_list_reuse}

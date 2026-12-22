@@ -20,7 +20,7 @@ def test_invalid_foundation_skin(cls, device, skin):
         cls("unused", device=device, dtype="float32", skin=skin)
 
 
-@pytest.mark.parametrize("cls", [MACEPolar, NequIPFoundation])
+@pytest.mark.parametrize("cls", [MACEFoundation, NequIPFoundation])
 @pytest.mark.parametrize("dtype", ["float64", "float32-mixed"])
 def test_metal_precision(cls, dtype):
     with pytest.raises(ValueError, match="float32"):

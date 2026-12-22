@@ -15,18 +15,20 @@ except ImportError:
 
 
 @pytest.fixture(scope="module")
-def omat_small(tmp_path_factory):
+def mace_model(tmp_path_factory):
+    model = os.environ.get("SYMMETRIX_MACE_MODEL")
     if MACEFoundation is None:
+        if model:
+            pytest.fail(
+                "SYMMETRIX_MACE_MODEL requires mace-torch and the MACE exporter"
+            )
         pytest.skip("symmetrix and mace-torch are not available")
     cache_dir = tmp_path_factory.mktemp("mace_cache")
-    xdg_cache_home = os.environ.get("XDG_CACHE_HOME")
-    os.environ["XDG_CACHE_HOME"] = str(cache_dir)
-    model = str(download_mace_mp_checkpoint("small-omat-0"))
-    if xdg_cache_home is None:
-        del os.environ["XDG_CACHE_HOME"]
-    else:
-        os.environ["XDG_CACHE_HOME"] = xdg_cache_home
-    model_json = cache_dir / "small-omat-0-1-8.json"
+    if not model:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv("XDG_CACHE_HOME", str(cache_dir))
+            model = str(download_mace_mp_checkpoint("small-omat-0"))
+    model_json = cache_dir / "mace-1-8.json"
     model_json.write_text(json.dumps(extract_mace_data(model, [1, 8])))
     return str(model_json)
 
@@ -57,6 +59,14 @@ KOKKOS = [
         (["-screen", "none"], "symmetrix/mace/foundation mpi_message_passing"),
         (["-screen", "none"], "symmetrix/mace/foundation/float32"),
         (["-screen", "none"], "symmetrix/mace/foundation/float32 mpi_message_passing"),
+        pytest.param(
+            ["-screen", "none", "-log", "none"],
+            "symmetrix/mace/foundation/metal",
+            marks=pytest.mark.skipif(
+                os.environ.get("SYMMETRIX_TEST_LAMMPS") != "metal",
+                reason="set SYMMETRIX_TEST_LAMMPS=metal on an Apple GPU",
+            ),
+        ),
         (KOKKOS, "symmetrix/mace/foundation"),
         (KOKKOS, "symmetrix/mace/foundation mpi_message_passing"),
         (KOKKOS, "symmetrix/mace/foundation/float32"),
@@ -64,7 +74,7 @@ KOKKOS = [
         (KOKKOS, "symmetrix/mace/foundation/float32-mixed"),
     ],
 )
-def test_water(omat_small, cmdargs, pair_style):
+def test_water(mace_model, cmdargs, pair_style):
     from ase.atoms import Atoms
 
     rng = np.random.default_rng(0)
@@ -75,11 +85,14 @@ def test_water(omat_small, cmdargs, pair_style):
         pbc=True,
     ).repeat((3, 3, 3))
     a.positions += rng.normal(0, 0.05, a.positions.shape)
-    a.calc = MACEFoundation(omat_small, device="cpu")
+    a.calc = MACEFoundation(mace_model, device="cpu")
 
+    metal = pair_style.endswith("/metal")
     try:
         lmp = lammps(cmdargs=cmdargs)
     except Exception as e:
+        if metal:
+            raise
         pytest.skip(str(e))
     lmp.commands_string(
         """
@@ -100,14 +113,17 @@ def test_water(omat_small, cmdargs, pair_style):
     lmp.commands_string(
         f"""
         pair_style      {pair_style}
-        pair_coeff      * * {omat_small} H O
+        pair_coeff      * * {mace_model} H O
         compute         peratom all pe/atom
         thermo_style    custom step pe pxx pyy pzz pxy pxz pyz
         run 0
         """
     )
+    if metal:
+        assert lmp.extract_pair("symmetrix_metal") == 1
     n = len(a)
-    tol = 1e-4 if "mixed" in pair_style else 1e-5 if "float32" in pair_style else 1e-9
+    fp32 = metal or "float32" in pair_style
+    tol = 1e-4 if "mixed" in pair_style else 1e-5 if fp32 else 1e-9
     assert lmp.get_thermo("pe") / n == pytest.approx(
         a.get_potential_energy() / n, abs=tol
     )

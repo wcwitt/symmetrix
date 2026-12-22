@@ -7,7 +7,6 @@ import numpy as np
 import pytest
 from ase import Atoms
 
-from symmetrix import _mace_foundation
 from symmetrix.experimental import MACEFoundation
 
 
@@ -24,12 +23,6 @@ def _unit_cell():
             (0.5, 0, 0.5),
         ],
     )
-
-
-@pytest.mark.parametrize("dtype", ["float64", "float32-mixed"])
-def test_metal_precision(dtype):
-    with pytest.raises(ValueError, match="float32"):
-        _mace_foundation.MACEFoundation("unused", "metal", dtype)
 
 
 @pytest.fixture(scope="module")

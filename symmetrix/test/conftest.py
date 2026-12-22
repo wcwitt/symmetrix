@@ -38,6 +38,42 @@ def model_cache():
     }
 
 
+@pytest.fixture
+def foundation_calculator(device):
+    """Skip unavailable accelerators, but surface model, shader and execution errors."""
+
+    def create(cls, model, dtype=None, **kwargs):
+        try:
+            return cls(model, device=device, dtype=dtype, **kwargs)
+        except RuntimeError as exc:
+            if device == "metal":
+                # PolarMACE has a separate extension. A broken dependency
+                # inside an installed extension must still fail the test.
+                cause = exc.__cause__
+                if (
+                    isinstance(cause, ModuleNotFoundError)
+                    and cause.name == "symmetrix._mace_polar_metal"
+                ):
+                    pytest.skip("symmetrix was built without Metal")
+                unavailable = (
+                    "built without Metal",
+                    "requires an Apple GPU with unified memory",
+                )
+            elif device == "cuda":
+                unavailable = (
+                    "built without CUDA",
+                    "no CUDA-capable device",
+                    "driver version is",
+                )
+            else:
+                raise
+            if any(msg in str(exc) for msg in unavailable):
+                pytest.skip(str(exc))
+            raise
+
+    return create
+
+
 @pytest.fixture(scope="session")
 def polar(tmp_path_factory):
     """Symmetrix JSON of the PolarMACE model in $SYMMETRIX_POLAR_MODEL, for H and O"""

@@ -184,9 +184,33 @@ Set environment variables before creating the calculator or starting LAMMPS.
 
 ## Integration tests
 
-[Hosted builds](../.github/workflows/apple-metal.yml) check compilation
-and CPU helpers. Use a physical GPU for integration tests. The [fixture
-generator](../symmetrix/test/generate_metal_fixtures.py) needs about
+[Hosted builds](../.github/workflows/apple-metal.yml) first check both
+installations without PyTorch. They then compare MACE-MP-0 medium against
+PyTorch FP64 on CPU and on Metal when available. Use `-rs` to check which
+cases were skipped. A CPU build or a runner without a GPU cannot verify Metal.
+
+### Trained models
+
+Run the existing framework comparisons with trusted checkpoints that support H and O.
+Use the MACE environment above with the electrostatics dependency below for
+PolarMACE, and the separate NequIP environment below for NequIP.
+Each test exports its own H/O JSON. Without local overrides, the MACE and
+NequIP tests fetch their upstream defaults and the PolarMACE comparisons skip.
+
+```bash
+# In the MACE environment
+export SYMMETRIX_MACE_MODEL="$PWD/models/mace-mp-0-medium.model"
+export SYMMETRIX_POLAR_MODEL="$PWD/models/MACE-POLAR-1-M.model"
+python -m pytest -q -rs symmetrix/test/test_{mace_foundation,mace_polar}.py -k 'not cuda'
+
+# In the NequIP environment
+export SYMMETRIX_NEQUIP_MODEL="$PWD/models/NequIP-OAM-S-0.1.nequip.zip"
+python -m pytest -q -rs symmetrix/test/test_nequip_foundation.py -k 'not cuda'
+```
+
+### Kernel and neighbour-list checks
+
+The [fixture generator](../symmetrix/test/generate_metal_fixtures.py) needs about
 1.2 GiB and an empty destination. These synthetic weights have no physical
 meaning. NequIP needs a separate environment for its e3nn version.
 
@@ -220,4 +244,15 @@ ln -s "$WORK/build-$mode/liblammps.dylib" "$WORK/py-$mode/lammps/liblammps.dylib
 export PYTHONPATH="$WORK/py-$mode"
 export SYMMETRIX_TEST_LAMMPS="$mode"
 python -m pytest -q -rs pair_symmetrix/test/test_apple.py
+```
+
+For the trained LAMMPS water cases, set `SYMMETRIX_TEST_LAMMPS=metal` and
+use the Metal wrapper on `PYTHONPATH`. Run the following in each model's
+environment with the corresponding checkpoint variable set. Point LAMMPS
+at PyTorch's OpenMP runtime for this process to avoid loading two copies.
+
+```bash
+family=mace  # or nequip
+DYLD_LIBRARY_PATH="$(python -c 'from pathlib import Path; import torch; print(Path(torch.__file__).parent / "lib")')" \
+  python -m pytest -q -rs "pair_symmetrix/test/test_pair_symmetrix_${family}_foundation.py" -k metal
 ```
