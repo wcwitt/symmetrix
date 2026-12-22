@@ -71,5 +71,9 @@ jobs:
             https://github.com/ACEsuit/mace-foundations/releases/download/mace_mp_0/2023-12-03-mace-128-L1_epoch-199.model \
             -o "$SYMMETRIX_MACE_MODEL"
           echo "01bfe22100139f424713cf921144e5509cbe353d67aa9fa1be9c6e1e0ed35845  $SYMMETRIX_MACE_MODEL" | shasum -a 256 -c -
-          python -m pytest -q -rs -k 'not cuda' \
+          # Homebrew embeds an absolute libomp path, so RPATH alone can load
+          # two OpenMP runtimes when the checkpoint exporter imports PyTorch.
+          torch_lib="$(python -c 'from pathlib import Path; import torch; print(Path(torch.__file__).parent / "lib")')"
+          test -f "$torch_lib/libomp.dylib"
+          DYLD_LIBRARY_PATH="$torch_lib" python -m pytest -q -rs -k 'not cuda' \
             symmetrix/test/test_mace_foundation.py::{test_vs_pytorch,test_list_reuse}

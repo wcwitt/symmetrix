@@ -125,6 +125,15 @@ def test_reference_and_resize(inputs, label, monkeypatch):
     a = water(inputs, label)
     cpu = cls(path, device="cpu", dtype="float64")
     metal = cls(path, device="metal", dtype="float32")
+    if cls is MACEPolar:
+        # A rejected first call must leave the calculator ready for a retry.
+        a.calc = metal
+        a.info["external_field"] = [0, 0, 0.1]
+        with pytest.raises(ValueError, match="external field"):
+            a.get_potential_energy()
+        with pytest.raises(ValueError, match="external field"):
+            metal.calculate(a)
+        a.info["external_field"] = [0, 0, 0]
     check(a, cpu, metal)
     with np.load(path.with_suffix(".npz")) as data:
         assert abs(a.get_potential_energy() - data["energy"]) < len(a) * 1e-5

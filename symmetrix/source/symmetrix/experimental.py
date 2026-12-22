@@ -193,14 +193,18 @@ class MACEPolar(BaseCalculator):
     def get_spin_polarized(self):
         return False
 
-    def total_charge_spin(self, atoms):
+    def _check_external_field(self, atoms):
         if self._on_metal and np.any(atoms.info.get("external_field", 0.0)):
             raise ValueError("MACEPolar on Metal requires a zero external field")
+
+    def total_charge_spin(self, atoms):
         return float(atoms.info.get("charge", self.charge)), float(
             atoms.info.get("spin", self.spin)
         )
 
     def check_state(self, atoms, tol=1e-15):
+        # ASE caches the incoming atoms before calling calculate().
+        self._check_external_field(atoms)
         changes = super().check_state(atoms, tol)
         if self.atoms is not None and self.total_charge_spin(
             atoms
@@ -209,6 +213,8 @@ class MACEPolar(BaseCalculator):
         return changes
 
     def calculate(self, atoms=None, properties=["energy"], system_changes=all_changes):
+        # Direct calls bypass check_state().
+        self._check_external_field(self.atoms if atoms is None else atoms)
         if atoms is not None:
             self.atoms = atoms.copy()
         a = self.atoms

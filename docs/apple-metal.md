@@ -208,6 +208,16 @@ export SYMMETRIX_NEQUIP_MODEL="$PWD/models/NequIP-OAM-S-0.1.nequip.zip"
 python -m pytest -q -rs symmetrix/test/test_nequip_foundation.py -k 'not cuda'
 ```
 
+Homebrew builds can link to an absolute `libomp.dylib` path. Loading that
+library alongside PyTorch's copy can crash checkpoint conversion. For a
+process that imports both packages, use PyTorch's OpenMP runtime as in
+the macOS workflow. The Conda build above already prefers this runtime.
+
+```bash
+torch_lib="$(python -c 'from pathlib import Path; import torch; print(Path(torch.__file__).parent / "lib")')"
+DYLD_LIBRARY_PATH="$torch_lib" python -m pytest -q -rs symmetrix/test/test_mace_foundation.py -k 'not cuda'
+```
+
 ### Kernel and neighbour-list checks
 
 The [fixture generator](../symmetrix/test/generate_metal_fixtures.py) needs about
@@ -256,3 +266,12 @@ family=mace  # or nequip
 DYLD_LIBRARY_PATH="$(python -c 'from pathlib import Path; import torch; print(Path(torch.__file__).parent / "lib")')" \
   python -m pytest -q -rs "pair_symmetrix/test/test_pair_symmetrix_${family}_foundation.py" -k metal
 ```
+
+## Acknowledgements
+
+We thank the [TurboMACE](https://github.com/SMTG-Bham/TurboMACE) developers
+for their work on Apple Silicon. Their Metal backend informed our approach
+to model-specific shader generation, fused spline evaluation and tensor
+products, sender-ordered gradient accumulation, and the division of work
+between FP64 CPU calculations and FP32 GPU kernels. Symmetrix uses its own
+model format, compressed radial basis and polynomial contraction trees.
