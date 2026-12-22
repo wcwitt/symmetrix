@@ -19,7 +19,7 @@
 #include "force.h"
 #include "nequip_foundation.hpp"
 #ifdef SYMMETRIX_METAL
-#include "nequip_foundation_metal.hpp"
+#include "metal_evaluators.hpp"
 #endif
 #include "memory.h"
 #include "neigh_list.h"

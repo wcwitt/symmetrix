@@ -31,7 +31,7 @@ PairStyle(symmetrix/mace/polar/metal,PairSymmetrixMACEPolarMetal);
 #include "lmpfftsettings.h"
 #include "mace_polar.hpp"
 #ifdef SYMMETRIX_METAL
-#include "mace_polar_metal.hpp"
+#include "metal_evaluators.hpp"
 #endif
 
 #include <map>

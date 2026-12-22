@@ -1,16 +1,13 @@
-# Symmetrix Python package
+# `symmetrix`
 
-**[Apple Silicon installation and first calculation](../docs/apple-metal.md)**
-covers Metal, Accelerate and OpenMP. The general instructions below use
-the standard CPU or CUDA build with Kokkos. If you have already installed
-Metal, retain your CMake options when reinstalling with extras.
+For Apple Silicon, use the [Mac build and ASE guide](../docs/apple-metal.md).
 
-### Standard build
+To build the `symmetrix` Python package:
 
-```bash
-git clone --branch apple-metal --recursive https://github.com/benshi97/symmetrix.git
+```
+git clone --recursive https://github.com/wcwitt/symmetrix
 cd symmetrix/symmetrix
-python -m pip install .
+pip install .
 ```
 
 If CUDA or a GPU is not detected, the defaults will build a CPU-only version, and the `use_kokkos`
@@ -38,7 +35,7 @@ pip install --verbose . \
 
 ### Generating Symmetrix `.json` model files
 
-Only convert trusted checkpoints. Generate JSON model files with the same Symmetrix version used to run simulations.
+Generate JSON model files with the same Symmetrix version used to run simulations.
 Regenerate them after updating Symmetrix.
 
 Install the Python package with the optional MACE dependencies:
@@ -78,21 +75,19 @@ for additional details.
 
 ### Foundation-model calculators (experimental)
 
+For Apple GPUs, choose `device="metal", dtype="float32"` on any of the three
+[supported calculator families](../docs/apple-metal.md#supported-models).
+
 For the models of `pair_style symmetrix/mace/foundation` (see [pair_symmetrix](../pair_symmetrix/README.md)),
 ```
 from symmetrix.experimental import MACEFoundation
-# dtype "float64", "float32" or "float32-mixed"; device "cuda" or "cpu". Metal requires "float32".
+# dtype "float64", "float32" or "float32-mixed"; device "cuda" or "cpu"
 atoms.calc = MACEFoundation("model.json", device="cuda", dtype="float64")
 ```
 evaluates them with the arithmetic of that pair style and a neighbor list of its own (built again when an atom has moved
-by half of `skin`, 1 Å by default), on CPUs with OpenMP threads, or on the GPU when CUDA was found at install time.
+by half of `skin`, 1 A by default), on CPUs with OpenMP threads, or on the GPU when CUDA was found at install time.
 The GPU code is built for the GPUs of the installing machine (for all major architectures, slowly, if it has none);
 elsewhere pass the architecture, e.g. `pip install ... -C cmake.define.CMAKE_CUDA_ARCHITECTURES=80`.
-
-For Apple GPUs select `device="metal", dtype="float32"` explicitly. See
-[the model requirements](../docs/metal-reference.md) for supported MACE
-presets, NequIP layouts and PolarMACE electrostatics.
-
 `NequIPFoundation` does the same for the models of `pair_style symmetrix/nequip/foundation`:
 ```
 from symmetrix.experimental import NequIPFoundation

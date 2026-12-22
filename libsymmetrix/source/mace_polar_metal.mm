@@ -1,9 +1,7 @@
-#include "mace_polar_metal.hpp"
+#include "metal_evaluators.hpp"
 #include "mace_polar.hpp"
-#include "mace_polar_tensor.hpp"
 #include "mace_polar_msl.hpp"
 #include "mace_polar_compensated.hpp"
-#include "mace_polar_dense.hpp"
 #include "mace_polar_fft.hpp"
 #include "sphericart.hpp"
 

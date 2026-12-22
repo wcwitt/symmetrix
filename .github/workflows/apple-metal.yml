@@ -4,7 +4,7 @@ on:
   push:
     branches: [apple-metal]
   pull_request:
-    branches: [apple-metal]
+    branches: [main, apple-metal]
   workflow_dispatch:
 
 permissions:
@@ -60,5 +60,4 @@ jobs:
             symmetrix/test/test_{cubic_spline,cubic_spline_set,multilayer_perceptron,multivariate_polynomial,tools,zbl}.py \
             symmetrix/test/test_mace_foundation.py::test_neighbor_list \
             symmetrix/test/test_mace_foundation_metal.py::test_metal_precision \
-            symmetrix/test/test_metal_families.py::{test_metal_precision,test_invalid_foundation_skin} \
-            symmetrix/test/test_polar_skin.py::{test_invalid_skin,test_polar_skin}
+            symmetrix/test/test_metal_families.py::{test_metal_precision,test_invalid_foundation_skin,test_invalid_skin,test_polar_skin}

@@ -1,8 +1,6 @@
 # Using `pair_symmetrix`
 
-**Apple Silicon** — follow the [Mac build and run guide](../docs/lammps-apple.md)
-for native Metal and CPU pair styles, [SrTiO3](examples/in.sto) and
-[water](examples/in.water) examples, and comparisons against ASE.
+For Apple Silicon, see the [CPU and Metal instructions and examples](../docs/apple-metal.md#lammps).
 
 > [!WARNING]
 > Symmetrix now requires the [10 September 2025](https://github.com/lammps/lammps/releases/tag/patch_10Sep2025) LAMMPS release, or newer.
@@ -36,24 +34,23 @@ pair_coeff    * * NequIP-OAM-S-0.1-H-O.json H O
 and the same variants (`symmetrix/nequip/float32`, Kokkos) and settings (`no_domain_decomposition`,
 `mpi_message_passing`) as `symmetrix/mace`.
 
-For CUDA, run the Kokkos styles with `newton on` and half neighbor lists.
+On GPUs, run the Kokkos styles with `newton on` and half neighbor lists:
 ```
 mpirun -np 4 lmp -k on g 4 -sf kk -pk kokkos newton on neigh half -in in.lammps
 ```
 
 ### Foundation-model pair styles (experimental)
 
-Fixed-architecture models have specialized pair styles. The CPU versions use OpenMP threads in each MPI
-process. For Apple GPUs use [the explicit Metal styles](../docs/lammps-apple.md). For NVIDIA GPUs use a
-CUDA build of Kokkos and `-sf kk`.
+Fixed-architecture models have specialized pair styles, each with CPU (OpenMP threads in each MPI process) and NVIDIA GPU
+(a CUDA build of Kokkos and `-sf kk`) versions:
 ```
-pair_style    symmetrix/mace/foundation              # or .../float32, .../float32-mixed (CUDA), .../metal
+pair_style    symmetrix/mace/foundation              # or .../float32, or .../float32-mixed (GPU only)
 pair_coeff    * * mace-mp-0b3-medium-1-8.json H O
-pair_style    symmetrix/nequip/foundation            # or .../float32, .../float32-mixed (CUDA), .../metal
+pair_style    symmetrix/nequip/foundation            # or .../float32, or .../float32-mixed (GPU only)
 pair_coeff    * * NequIP-OAM-L-0.1-H-O.json H O
 ```
 The plain names run in fp64, `float32` in fp32. Both families take `no_domain_decomposition` (one process, the default)
-and `mpi_message_passing` (the default with several processes). Run the CUDA versions with
+and `mpi_message_passing` (the default with several processes); on NVIDIA GPUs, run them as
 ```
 mpirun -np 4 lmp -k on g 4 -sf kk -pk kokkos newton on neigh half -in in.lammps
 ```
@@ -86,13 +83,15 @@ The default 256 spline points have proven sufficient for most observables. For v
 
 ### Building LAMMPS
 
-Use CMake >= 3.27 and a C++20 compiler such as Apple Clang 17, GCC >= 11
-or a recent Intel compiler. Set `-D CMAKE_CXX_STANDARD=20`.
+Some (probably incomplete) prerequisites are:
+* CMake >= 3.27
+* GCC >= 11 or newish Intel compilers
+* C++20 support, likely activated with `-D CMAKE_CXX_STANDARD=20`
 
-Choose the build instructions for your machine.
-* [Apple Silicon](../docs/lammps-apple.md)
-* [ARCHER2](#building-lammps-on-archer2)
-* [Harvard's FASRC Cannon](#building-lammps-on-fasrc-cannon)
+Below are recipies for building LAMMPS with `pair_symmetrix` on various machines:
+* [Apple Silicon](../docs/apple-metal.md#lammps)
+* [ARCHER2](#building-lammps-on-archer2);
+* [Harvard's FASRC Cannon](#building-lammps-on-fasrc-cannon).
 
 -----
 
@@ -216,23 +215,20 @@ symmetrix_extract_mace -m MACE-POLAR-1-M.model -s H O -o polar-m-H-O.json
 and run with
 ```
 pair_style    symmetrix/mace/polar [charge Q] [spin S] [mesh h] [order P] [direct]
-pair_style    symmetrix/mace/polar/metal [charge Q] [spin S]
 pair_style    symmetrix/mace/polar/cuda [charge Q] [spin S] [mesh h] [order P] [direct] [grid lammps|local] [float32-mixed]   # -sf kk
 pair_coeff    * * polar-m-H-O.json H O
 ```
 for periodic cells with total charge `Q` (0) and spin multiplicity `S` (1).
-All three styles require KSPACE. The [Apple Metal style](../docs/lammps-apple.md#settings-for-production-inputs)
-uses its own projection settings and requires a single process.
-
+The [Metal style](../docs/apple-metal.md#lammps) uses separate electrostatics settings.
 The CPU and CUDA styles default to a smooth
 particle-mesh Ewald grid of spacing at most `h` A (0.7) with B-splines of order `P` (8), distributed over the MPI
-processes like PPPM's. Enable `-D PKG_KSPACE=on` and add `-D FFT_KOKKOS=CUFFT` for the CUDA style.
-The defaults were validated for MACE-POLAR-1's k-space cutoff of 1.85/A. A warning is printed when `h` times the
+processes like PPPM's, so LAMMPS needs the KSPACE package (`-D PKG_KSPACE=on`, with `-D FFT_KOKKOS=CUFFT` for the GPU
+style). The defaults were validated for MACE-POLAR-1's k-space cutoff of 1.85/A; a warning is printed when `h` times the
 model's cutoff is more than 5% above 0.7 x 1.8467. `direct` sums over the model's k-vectors instead (one process).
 On one process the CPU style uses direct sums, with a warning, for cells too small for the grid's B-spline
 stencil (a few A); with several processes that is an error.
 
-On one NVIDIA GPU the grid stays whole and is transformed with cuFFT (`grid local`, the default on one process); `grid lammps`
+On one GPU the grid stays whole and is transformed with cuFFT (`grid local`, the default on one process); `grid lammps`
 uses LAMMPS's distributed grid and FFTs, as on several GPUs. The GPU style runs in float32; `float32-mixed` runs the
 GEMMs on fp16 tensor cores to float32 accuracy and stores part of the second-layer splines in fp16. Its tensor products
 are compiled for those of MACE-POLAR-1 (`l_max` 3, `L_max` 1, correlation order 3, 128 edge channels), checked when the

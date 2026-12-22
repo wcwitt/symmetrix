@@ -1,6 +1,6 @@
 #include "evaluator.hpp"
 #include "nequip_foundation.hpp"
-#include "nequip_foundation_metal.hpp"
+#include "metal_evaluators.hpp"
 
 #include <algorithm>
 #include <array>

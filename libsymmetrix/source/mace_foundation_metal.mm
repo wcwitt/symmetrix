@@ -3,7 +3,7 @@
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 
 #include "mace_foundation.hpp"
-#include "mace_foundation_metal.hpp"
+#include "metal_evaluators.hpp"
 #include "mace_foundation_msl.hpp"
 
 #include <chrono>

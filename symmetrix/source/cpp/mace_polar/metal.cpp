@@ -1,7 +1,7 @@
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
-#include "mace_polar_metal.hpp"
+#include "metal_evaluators.hpp"
 
 namespace py = pybind11;
 template<class T> using Array = py::array_t<T, py::array::c_style | py::array::forcecast>;

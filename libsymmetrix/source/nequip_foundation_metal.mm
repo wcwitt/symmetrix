@@ -1,4 +1,4 @@
-#include "nequip_foundation_metal.hpp"
+#include "metal_evaluators.hpp"
 #include "nequip_foundation.hpp"
 #include "metal_tensor_product.hpp"
 

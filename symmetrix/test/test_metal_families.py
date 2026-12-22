@@ -1,12 +1,14 @@
-"""Metal-only integration cases use the optional seed-42 H/O JSON and NPZ files."""
+"""Calculator checks and integration tests using optional seed-42 H/O fixtures."""
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from ase import Atoms
 
+from symmetrix._mace_foundation import neighbor_list
 from symmetrix.experimental import MACEFoundation, MACEPolar, NequIPFoundation
 
 
@@ -25,13 +27,59 @@ def test_metal_precision(cls, dtype):
         cls("unused", device="metal", dtype=dtype)
 
 
+@pytest.mark.parametrize("value", ["-1", "nan", "inf", "unknown"])
+def test_invalid_skin(value, monkeypatch):
+    monkeypatch.setenv("SYMMETRIX_METAL_POLAR_SKIN", value)
+    with pytest.raises(ValueError, match="SYMMETRIX_METAL_POLAR_SKIN"):
+        MACEPolar("unused", device="metal")
+
+
+def test_polar_skin():
+    calc = MACEPolar.__new__(MACEPolar)
+    calc.evaluator = SimpleNamespace(r_cut=2.0)
+    calc._candidates = None
+    calc._skin = 0.5
+    builds = []
+
+    def build(*args):
+        builds.append(1)
+        return neighbor_list(*args)
+
+    calc._neighbor_list = build
+    x = np.array([[0.0, 0.0, 0.0], [2.125, 0.0, 0.0]])
+    cell = np.diag([4.0, 4.0, 4.0])
+
+    def check_edges(count):
+        i, j, d, r = calc._edges(x, cell)
+        assert len(builds) == count
+        a, b, s = neighbor_list(x, cell, np.ones(3, dtype=bool), 2.0)
+        expected = x[b] - x[a] + s @ cell
+        assert sorted(zip(i, j, map(tuple, d))) == sorted(
+            zip(a, b, map(tuple, expected))
+        )
+        np.testing.assert_allclose(r, np.linalg.norm(d, axis=1))
+        return len(r)
+
+    assert check_edges(1) == 2  # Across the periodic boundary.
+    x[1, 0] = 2.0
+    assert check_edges(1) == 0  # Both images exactly at the cutoff.
+    x[1, 0] = 1.9375
+    assert check_edges(1) == 2
+    x[1, 0] = 1.875
+    check_edges(2)  # Exactly half the skin from the saved coordinates.
+    cell[0, 1] = 0.25
+    check_edges(3)
+    x = np.vstack([x, [1.5, 1.0, 0.0]])
+    check_edges(4)
+    x[0] += cell[0]
+    check_edges(5)
+
+
 @pytest.fixture(scope="module")
 def inputs():
     folder = os.environ.get("SYMMETRIX_TEST_FAMILIES")
     if not folder:
-        pytest.skip(
-            "set SYMMETRIX_TEST_FAMILIES to the generated H/O fixtures on a Metal host"
-        )
+        pytest.skip("set SYMMETRIX_TEST_FAMILIES to the generated H/O fixtures")
     return Path(folder)
 
 
@@ -113,6 +161,44 @@ def test_reference_and_resize(inputs, label, monkeypatch):
         assert metal.evaluator.profile["rebuilds"] == 4
         isolated = Atoms("O", calculator=metal)
         np.testing.assert_array_equal(isolated.get_forces(), np.zeros((1, 3)))
+
+
+@pytest.mark.parametrize("device", ["cpu", "metal"])
+def test_nequip_precise(inputs, monkeypatch, device):
+    path = inputs / "S-zbl.json"
+    atoms = water(inputs, "S-zbl")
+    monkeypatch.delenv("SYMMETRIX_NEQUIP_PRECISE", raising=False)
+    baseline = NequIPFoundation(path, device=device, dtype="float32")
+    monkeypatch.setenv("SYMMETRIX_NEQUIP_PRECISE", "1")
+    precise = NequIPFoundation(path, device=device, dtype="float32")
+    reference = NequIPFoundation(path, device="cpu", dtype="float64")
+    monkeypatch.setenv("SYMMETRIX_NEQUIP_PRECISE", "0")
+    assert (
+        baseline.evaluator.profile["precise"]
+        == reference.evaluator.profile["precise"]
+        == 0
+    )
+    assert precise.evaluator.profile["precise"] == 1
+    for frame in (atoms, atoms.repeat((2, 1, 1)), atoms[::-1]):
+        for calc in (precise, baseline):
+            check(frame, reference, calc)
+
+
+def test_polar_tiled_skin(inputs, monkeypatch):
+    path = inputs / "polar-wide.json"
+    a = water(inputs, "polar-wide")
+    monkeypatch.setenv("SYMMETRIX_METAL_POLAR_SKIN", "0.25")
+    monkeypatch.setenv("SYMMETRIX_METAL_POLAR_TILED", "1")
+    monkeypatch.setenv("SYMMETRIX_METAL_POLAR_GROUPED", "1")
+    monkeypatch.delenv("SYMMETRIX_METAL_POLAR_MPS", raising=False)
+    metal = MACEPolar(path, device="metal")
+    cpu = MACEPolar(path, device="cpu")
+    assert metal.evaluator.profile["tiled"] == 1
+    assert metal.evaluator.profile["forward_groups"] > 0
+    moved = a.copy()
+    moved.positions[1, 0] += 0.02
+    for frame in (a, moved, moved[:-3], moved.repeat((2, 1, 1))):
+        check(frame, cpu, metal)
 
 
 @pytest.mark.parametrize("label", ["polar", "polar-wide"])
