@@ -21,7 +21,7 @@ dependencies = [
 
 [project.optional-dependencies]
 mace = [
-    "torch>=2.5",
+    "torch>=2.5,<2.16",  # mace-torch 0.3.17 pins e3nn 0.4.4, which needs torch.jit.script (removed in 2.16)
     "mace-torch",
 ]
 nequip = [
