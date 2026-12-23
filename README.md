@@ -15,6 +15,11 @@ See the `symmetrix` [README](symmetrix/README.md) to build and use the Python pa
 
 See the `pair_symmetrix` [README](pair_symmetrix/README.md) for use from LAMMPS.
 
+### Apple Silicon
+
+The [Mac guide](docs/apple-metal.md) covers CPU and Metal builds for MACE,
+NequIP and PolarMACE with [ASE](docs/apple-metal.md#ase) and [LAMMPS](docs/apple-metal.md#lammps).
+
 ### Development Setup
 
 Use `uv` to create a virtual environment and install the package with its test dependencies:
@@ -49,5 +54,8 @@ is licensed under the [GNU General Public License (GPLv2)](pair_symmetrix/LICENS
 to maintain consistency with LAMMPS.
 
 ### Acknowledgements
+
+[TurboMACE](https://github.com/SMTG-Bham/TurboMACE) served as a design
+reference and performance comparison for MACE on Apple GPUs.
 
 An early phase of this project, leading to the Kokkos-based MACE implementation, was supported by the Schmidt Sciences Virtual Institute for Scientific Software (VISS). This engagment involved key contributions from Dave Brownell and Ketan Bhardwaj of the Center for Scientific and Software Engineering at Georgia Tech.

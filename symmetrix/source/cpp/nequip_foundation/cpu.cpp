@@ -1,10 +1,12 @@
 #include "evaluator.hpp"
 #include "nequip_foundation.hpp"
+#include "metal_evaluators.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -13,8 +15,14 @@
 namespace {
 
 template <typename Precision>
-struct NequIPFoundationCPU : Evaluator {
-    NequIPFoundationCPU(const std::string& file, double skin) : nequip(file, "NequIPFoundation: "), skin(skin) {}
+struct NequIPHost : Evaluator {
+    NequIPHost(const std::string& file, double skin) : nequip(file, "NequIPFoundation: "), skin(skin)
+    {
+        const char* value = std::getenv("SYMMETRIX_NEQUIP_PRECISE");
+        nequip.precise = std::is_same_v<Precision, float> && value && std::string(value) == "1";
+        profile["precise"] = nequip.precise;
+    }
+    std::unique_ptr<NequIPMetal> metal;
     double compute(int n, const double* pos, const int* numbers, const double* cell, const bool* pbc,
                    double* forces, double* virial, double* energies) override;
     void compute_node_energies_forces();
@@ -29,7 +37,7 @@ struct NequIPFoundationCPU : Evaluator {
 };
 
 template <typename Precision>
-double NequIPFoundationCPU<Precision>::compute(int n, const double* pos, const int* numbers, const double* cell,
+double NequIPHost<Precision>::compute(int n, const double* pos, const int* numbers, const double* cell,
                                                const bool* pbc, double* forces, double* virial, double* energies)
 {
     std::fill(virial, virial + 6, 0.0);
@@ -46,6 +54,7 @@ double NequIPFoundationCPU<Precision>::compute(int n, const double* pos, const i
         rebuild = 4*(dx*dx + dy*dy + dz*dz) > skin*skin;
     }
     if (rebuild) {
+        ++profile["rebuilds"];
         natoms = -1;
         nequip.elem_all.resize(n);
         for (int i = 0; i < n; ++i) {
@@ -131,7 +140,11 @@ double NequIPFoundationCPU<Precision>::compute(int n, const double* pos, const i
         }
     }
 
-    compute_node_energies_forces();
+    if (metal) {
+        if constexpr (std::is_same_v<Precision, float>) metal->run(nequip, profile);
+        else throw std::logic_error("NequIP Metal requires float32");
+    } else compute_node_energies_forces();
+    ++profile["calls"];
 
     {
         std::fill(forces, forces + 3*(long)n, 0.0);
@@ -169,7 +182,7 @@ double NequIPFoundationCPU<Precision>::compute(int n, const double* pos, const i
 }
 
 template <typename Precision>
-void NequIPFoundationCPU<Precision>::compute_node_energies_forces()
+void NequIPHost<Precision>::compute_node_energies_forces()
 {
     // E = \sum_i E_i,  \mathbf{r}_{ij} = \mathbf{x}_j - \mathbf{x}_i,  \mathbf{F}_{ij} = -\partial E / \partial \mathbf{r}_{ij},  \bar{X} = \partial E / \partial X
     // \lambda = (l, p),  H^{(0)}_i = H^{(0)}_{a_i},  X^{(0)}_j = X^{(0)}_{a_j},  t = 0, \dots, T-1
@@ -182,8 +195,17 @@ void NequIPFoundationCPU<Precision>::compute_node_energies_forces()
 
 }    // namespace
 
+#ifdef NEQUIP_FOUNDATION_METAL
+std::unique_ptr<Evaluator> nequip_foundation_metal(const std::string& file, double skin)
+{
+    auto host = std::make_unique<NequIPHost<float>>(file, skin);
+    host->metal = make_nequip_metal(host->nequip, host->profile);
+    return host;
+}
+#endif
+
 std::unique_ptr<Evaluator> nequip_foundation_cpu(const std::string& file, const std::string& dtype, double skin)
 {
-    if (dtype == "float32") return std::make_unique<NequIPFoundationCPU<float>>(file, skin);
-    return std::make_unique<NequIPFoundationCPU<double>>(file, skin);
+    if (dtype == "float32") return std::make_unique<NequIPHost<float>>(file, skin);
+    return std::make_unique<NequIPHost<double>>(file, skin);
 }

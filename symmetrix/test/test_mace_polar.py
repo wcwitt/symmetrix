@@ -142,6 +142,7 @@ def reference():
 def devices():
     return [
         pytest.param("cpu", "float64", 1e-6, 2e-4, 5e-6, id="cpu-float64"),
+        pytest.param("metal", "float32", 1e-5, 1e-3, 2e-5, id="metal-float32"),
         pytest.param(
             "cuda",
             "float32",
@@ -169,9 +170,11 @@ def devices():
 
 @pytest.mark.parametrize("name", ["water", "triclinic", "hydroxide", "radical"])
 @pytest.mark.parametrize("device,dtype,e_tol,f_tol,s_tol", devices())
-def test_against_pytorch(polar, reference, name, device, dtype, e_tol, f_tol, s_tol):
+def test_against_pytorch(
+    polar, reference, name, foundation_calculator, device, dtype, e_tol, f_tol, s_tol
+):
     a = structures()[name]
-    a.calc = MACEPolar(polar, device=device, dtype=dtype)
+    a.calc = foundation_calculator(MACEPolar, polar, dtype)
     energy, forces, stress = reference(name)
     e, f, s = a.get_potential_energy(), a.get_forces(), a.get_stress()
     print(
@@ -199,34 +202,38 @@ def test_forces_finite_differences(polar):
     assert np.abs(forces - numerical).max() < 1e-5
 
 
-def test_charge_and_spin_from_info(polar):
+@pytest.mark.parametrize("device", ["cpu", "metal"])
+def test_charge_and_spin_from_info(polar, foundation_calculator):
     a = structures()["water"]
-    a.calc = MACEPolar(polar, device="cpu")
+    a.calc = foundation_calculator(MACEPolar, polar)
     neutral = a.get_potential_energy()
     a.info["charge"] = 1
     a.info["spin"] = 2
     cation = a.get_potential_energy()
     assert cation != neutral
     b = structures()["water"]
-    b.calc = MACEPolar(polar, device="cpu", charge=1, spin=2)
+    b.calc = foundation_calculator(MACEPolar, polar, charge=1, spin=2)
     assert abs(b.get_potential_energy() - cation) < 1e-8 * abs(cation)
 
 
-def test_translation_and_wrapping(polar):
+@pytest.mark.parametrize("device", ["cpu", "metal"])
+def test_translation_and_wrapping(polar, foundation_calculator, device):
     a = structures()["triclinic"]
-    a.calc = MACEPolar(polar, device="cpu")
+    a.calc = foundation_calculator(MACEPolar, polar)
+    e_tol, f_tol = (1e-8, 1e-7) if device == "cpu" else (len(a) * 1e-5, 1e-3)
     e, f = a.get_potential_energy(), a.get_forces()
     b = a.copy()
     b.positions += [3.7, -11.2, 5.1]
-    b.calc = MACEPolar(polar, device="cpu")
-    assert abs(b.get_potential_energy() - e) < 1e-8
-    assert np.abs(b.get_forces() - f).max() < 1e-7
+    b.calc = foundation_calculator(MACEPolar, polar)
+    assert abs(b.get_potential_energy() - e) < e_tol
+    assert np.abs(b.get_forces() - f).max() < f_tol
     b.wrap()
-    assert abs(b.get_potential_energy() - e) < 1e-8
+    assert abs(b.get_potential_energy() - e) < e_tol
 
 
-def test_rejects_open_boundaries_and_unknown_elements(polar):
-    calc = MACEPolar(polar, device="cpu")
+@pytest.mark.parametrize("device", ["cpu", "metal"])
+def test_rejects_open_boundaries_and_unknown_elements(polar, foundation_calculator):
+    calc = foundation_calculator(MACEPolar, polar)
     a = structures()["water"]
     a.pbc = [True, True, False]
     a.calc = calc
@@ -250,6 +257,8 @@ def test_rejects_open_boundaries_and_unknown_elements(polar):
         ("gpu", None, "device"),
         ("cpu", "float32", "float64"),
         ("cuda", "float64", "float32"),
+        ("metal", "float64", "float32"),
+        ("metal", "float32-mixed", "float32"),
     ],
 )
 def test_rejects_unknown_device_and_dtype(device, dtype, match):

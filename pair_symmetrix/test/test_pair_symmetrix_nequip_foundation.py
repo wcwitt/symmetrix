@@ -1,4 +1,5 @@
 import json
+import os
 
 import numpy as np
 import pytest
@@ -13,13 +14,16 @@ except ImportError:
 
 @pytest.fixture(scope="module")
 def oam_small(tmp_path_factory):
+    model = os.environ.get("SYMMETRIX_NEQUIP_MODEL")
     if NequIPFoundation is None:
+        if model:
+            pytest.fail("SYMMETRIX_NEQUIP_MODEL requires NequIP and its exporter")
         pytest.skip("symmetrix and nequip are not available")
-    pytest.importorskip("nequip")
+    if not model:
+        pytest.importorskip("nequip")
+        model = "nequip.net:mir-group/NequIP-OAM-S:0.1"
     model_json = tmp_path_factory.mktemp("nequip") / "NequIP-OAM-S-1-8.json"
-    model_json.write_text(
-        json.dumps(extract_nequip_data("nequip.net:mir-group/NequIP-OAM-S:0.1", [1, 8]))
-    )
+    model_json.write_text(json.dumps(extract_nequip_data(model, [1, 8])))
     return str(model_json)
 
 
@@ -48,6 +52,14 @@ KOKKOS = [
         (["-screen", "none"], "symmetrix/nequip/foundation no_domain_decomposition"),
         (["-screen", "none"], "symmetrix/nequip/foundation mpi_message_passing"),
         (["-screen", "none"], "symmetrix/nequip/foundation/float32"),
+        pytest.param(
+            ["-screen", "none", "-log", "none"],
+            "symmetrix/nequip/foundation/metal",
+            marks=pytest.mark.skipif(
+                os.environ.get("SYMMETRIX_TEST_LAMMPS") != "metal",
+                reason="set SYMMETRIX_TEST_LAMMPS=metal on an Apple GPU",
+            ),
+        ),
         (KOKKOS, "symmetrix/nequip/foundation"),
         (KOKKOS, "symmetrix/nequip/foundation mpi_message_passing"),
         (KOKKOS, "symmetrix/nequip/foundation/float32"),
@@ -67,9 +79,12 @@ def test_water(oam_small, cmdargs, pair_style):
     a.positions += rng.normal(0, 0.05, a.positions.shape)
     a.calc = NequIPFoundation(oam_small, device="cpu")
 
+    metal = pair_style.endswith("/metal")
     try:
         lmp = lammps(cmdargs=cmdargs)
     except Exception as e:
+        if metal:
+            raise
         pytest.skip(str(e))
     lmp.commands_string(
         """
@@ -96,8 +111,11 @@ def test_water(oam_small, cmdargs, pair_style):
         run 0
         """
     )
+    if metal:
+        assert lmp.extract_pair("symmetrix_metal") == 1
     n = len(a)
-    tol = 1e-4 if "mixed" in pair_style else 1e-5 if "float32" in pair_style else 1e-6
+    fp32 = metal or "float32" in pair_style
+    tol = 1e-4 if "mixed" in pair_style else 1e-5 if fp32 else 1e-6
     assert lmp.get_thermo("pe") / n == pytest.approx(
         a.get_potential_energy() / n, abs=tol
     )

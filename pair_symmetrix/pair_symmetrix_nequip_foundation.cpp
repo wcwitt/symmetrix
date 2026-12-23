@@ -18,17 +18,45 @@
 #include "error.h"
 #include "force.h"
 #include "nequip_foundation.hpp"
+#ifdef SYMMETRIX_METAL
+#include "metal_evaluators.hpp"
+#endif
 #include "memory.h"
 #include "neigh_list.h"
 #include "neigh_request.h"
 #include "neighbor.h"
+#include "update.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <type_traits>
+
 
 using namespace LAMMPS_NS;
+using PairClock = std::chrono::steady_clock;
+
+#ifdef SYMMETRIX_METAL
+PairSymmetrixNequIPFoundationMetal::PairSymmetrixNequIPFoundationMetal(LAMMPS *lmp)
+  : PairSymmetrixNequIPFoundation<float>(lmp)
+{
+  use_metal = true;
+}
+#endif
+
+template <typename Precision>
+void *PairSymmetrixNequIPFoundation<Precision>::extract(const char *name, int &dim)
+{
+  const std::string key(name);
+  if (key.compare(0, 10, "symmetrix_") != 0) return nullptr;
+  const auto found = profile.find(key.substr(10));
+  if (found == profile.end()) return nullptr;
+  dim = 0;
+  return &found->second;
+}
 
 /* ---------------------------------------------------------------------- */
 
@@ -57,8 +85,10 @@ PairSymmetrixNequIPFoundation<Precision>::~PairSymmetrixNequIPFoundation()
 
 template <typename Precision>
 void PairSymmetrixNequIPFoundation<Precision>::compute(int eflag, int vflag)
-{
+try {
+  const auto begin = PairClock::now();
   ev_init(eflag, vflag);
+  if (use_metal && atom->nlocal == 0) return;
   if (vflag_atom) error->all(FLERR, "Atomic virials not yet supported by pair_style {}", force->pair_style);
   const int T = nequip->num_elements;
 
@@ -68,7 +98,12 @@ void PairSymmetrixNequIPFoundation<Precision>::compute(int eflag, int vflag)
     nall = atom->nlocal + atom->nghost;
     if (inum != nlocal) error->one(FLERR, "{} needs every local atom in the neighbor list", force->pair_style);
     nequip->elem_all.resize(nall);
-    for (int i = 0; i < nall; ++i) nequip->elem_all[i] = nequip_types[atom->type[i] - 1];
+    for (int i = 0; i < nall; ++i) {
+      const auto *x = atom->x[i];
+      if (!std::isfinite(x[0]) || !std::isfinite(x[1]) || !std::isfinite(x[2]))
+        error->one(FLERR, "{} found non-finite atom coordinates", force->pair_style);
+      nequip->elem_all[i] = nequip_types[atom->type[i] - 1];
+    }
     nequip->atom_of_node.clear();
     nequip->segments.clear();
     for (int t = 0; t < T; ++t) {
@@ -97,7 +132,7 @@ void PairSymmetrixNequIPFoundation<Precision>::compute(int eflag, int vflag)
       if (owner < 0 or owner >= nlocal) error->one(FLERR, "{}: a ghost atom has no local owner", force->pair_style);
       nequip->row_of_atom[i] = nequip->row_of_atom[owner];
     }
-    nequip->locks.reset(new std::atomic_flag[nequip->NR]());
+    if (!use_metal) nequip->locks.reset(new std::atomic_flag[nequip->NR]());
   }
 
   {
@@ -134,7 +169,7 @@ void PairSymmetrixNequIPFoundation<Precision>::compute(int eflag, int vflag)
         const double dy = pos[j][1] - pos[i][1];
         const double dz = pos[j][2] - pos[i][2];
         const double r2 = dx*dx + dy*dy + dz*dz;
-        if (r2 >= r_cut2) continue;
+        if (!(r2 < r_cut2)) continue;
         nequip->neigh_indices[e] = j;
         nequip->neigh_rows[e] = nequip->row_of_atom[j];
         nequip->neigh_elem[e] = nequip->elem_all[j];
@@ -147,7 +182,20 @@ void PairSymmetrixNequIPFoundation<Precision>::compute(int eflag, int vflag)
     }
   }
 
-  compute_node_energies_forces();
+  const auto prepared = PairClock::now();
+  const double host_graph = std::chrono::duration<double>(prepared - begin).count();
+  profile["graph_s"] += host_graph;
+  profile["host_graph_s"] += host_graph;
+  profile["edges"] = nequip->start.back();
+#ifdef SYMMETRIX_METAL
+  if constexpr (std::is_same_v<Precision, float>) {
+    if (metal) metal->run(*nequip, profile);
+  }
+#endif
+  if (!use_metal) compute_node_energies_forces();
+  const auto evaluated = PairClock::now();
+  profile["compute_s"] += std::chrono::duration<double>(evaluated - prepared).count();
+
 
   {
     double** f = atom->f;
@@ -192,6 +240,12 @@ void PairSymmetrixNequIPFoundation<Precision>::compute(int eflag, int vflag)
     if (vflag_global)
       for (int k = 0; k < 6; ++k) virial[k] += vir[k];
   }
+  profile["reduce_s"] += std::chrono::duration<double>(PairClock::now() - evaluated).count();
+  ++profile["calls"];
+} catch (const LAMMPSException &) {
+  throw;
+} catch (const std::exception &e) {
+  error->one(FLERR, "{}: {}", force->pair_style, e.what());
 }
 
 /* ---------------------------------------------------------------------- */
@@ -249,7 +303,11 @@ void PairSymmetrixNequIPFoundation<Precision>::settings(int narg, char **arg)
 
   if (mode == "no_domain_decomposition" and comm->nprocs != 1)
     error->all(FLERR, "Cannot use no_domain_decomposition with multiple MPI processes");
+  if (use_metal && (comm->nprocs != 1 || mode == "mpi_message_passing"))
+    error->all(FLERR, "{} requires one MPI process and no_domain_decomposition", force->pair_style);
   exchange = (mode == "mpi_message_passing");
+  if (use_metal && std::string(update->unit_style) != "metal")
+    error->all(FLERR, "{} requires units metal", force->pair_style);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -264,7 +322,27 @@ void PairSymmetrixNequIPFoundation<Precision>::coeff(int narg, char **arg)
                    force->pair_style);
 
   utils::logmesg(lmp, "Loading NequIP foundation model from \'{}\' ... ", arg[2]);
-  nequip = std::make_unique<NequIPFoundation<Precision>>(arg[2], std::string(force->pair_style) + ": ");
+  profile.clear();
+  profile["metal"] = use_metal;
+  profile["precision_bits"] = 8 * sizeof(Precision);
+  try {
+#ifdef SYMMETRIX_METAL
+    metal.reset();
+#endif
+    nequip = std::make_unique<NequIPFoundation<Precision>>(arg[2], std::string(force->pair_style) + ": ");
+    const char *precise = std::getenv("SYMMETRIX_NEQUIP_PRECISE");
+    nequip->precise = std::is_same_v<Precision, float> && precise && std::string(precise) == "1";
+    profile["precise"] = nequip->precise;
+#ifdef SYMMETRIX_METAL
+    if constexpr (std::is_same_v<Precision, float>) {
+      if (use_metal) {
+        metal = make_nequip_metal(*nequip, profile);
+      }
+    }
+#endif
+  } catch (const std::exception &e) {
+    error->one(FLERR, "{}: {}", force->pair_style, e.what());
+  }
   utils::logmesg(lmp, "success\n");
 
   nequip_types.assign(narg-3, -1);

@@ -1,5 +1,7 @@
 # Using `pair_symmetrix`
 
+For Apple Silicon, see the [CPU and Metal instructions and examples](../docs/apple-metal.md#lammps).
+
 > [!WARNING]
 > Symmetrix now requires the [10 September 2025](https://github.com/lammps/lammps/releases/tag/patch_10Sep2025) LAMMPS release, or newer.
 
@@ -39,7 +41,7 @@ mpirun -np 4 lmp -k on g 4 -sf kk -pk kokkos newton on neigh half -in in.lammps
 
 ### Foundation-model pair styles (experimental)
 
-Fixed-architecture models have specialized pair styles, each with CPU (OpenMP threads in each MPI process) and GPU
+Fixed-architecture models have specialized pair styles, each with CPU (OpenMP threads in each MPI process) and NVIDIA GPU
 (a CUDA build of Kokkos and `-sf kk`) versions:
 ```
 pair_style    symmetrix/mace/foundation              # or .../float32, or .../float32-mixed (GPU only)
@@ -48,7 +50,7 @@ pair_style    symmetrix/nequip/foundation            # or .../float32, or .../fl
 pair_coeff    * * NequIP-OAM-L-0.1-H-O.json H O
 ```
 The plain names run in fp64, `float32` in fp32. Both families take `no_domain_decomposition` (one process, the default)
-and `mpi_message_passing` (the default with several processes); on GPUs, run them as
+and `mpi_message_passing` (the default with several processes); on NVIDIA GPUs, run them as
 ```
 mpirun -np 4 lmp -k on g 4 -sf kk -pk kokkos newton on neigh half -in in.lammps
 ```
@@ -87,6 +89,7 @@ Some (probably incomplete) prerequisites are:
 * C++20 support, likely activated with `-D CMAKE_CXX_STANDARD=20`
 
 Below are recipies for building LAMMPS with `pair_symmetrix` on various machines:
+* [Apple Silicon](../docs/apple-metal.md#lammps)
 * [ARCHER2](#building-lammps-on-archer2);
 * [Harvard's FASRC Cannon](#building-lammps-on-fasrc-cannon).
 
@@ -215,7 +218,9 @@ pair_style    symmetrix/mace/polar [charge Q] [spin S] [mesh h] [order P] [direc
 pair_style    symmetrix/mace/polar/cuda [charge Q] [spin S] [mesh h] [order P] [direct] [grid lammps|local] [float32-mixed]   # -sf kk
 pair_coeff    * * polar-m-H-O.json H O
 ```
-for periodic cells with total charge `Q` (0) and spin multiplicity `S` (1). The electrostatics run on a smooth
+for periodic cells with total charge `Q` (0) and spin multiplicity `S` (1).
+The [Metal style](../docs/apple-metal.md#lammps) uses separate electrostatics settings.
+The CPU and CUDA styles default to a smooth
 particle-mesh Ewald grid of spacing at most `h` A (0.7) with B-splines of order `P` (8), distributed over the MPI
 processes like PPPM's, so LAMMPS needs the KSPACE package (`-D PKG_KSPACE=on`, with `-D FFT_KOKKOS=CUFFT` for the GPU
 style). The defaults were validated for MACE-POLAR-1's k-space cutoff of 1.85/A; a warning is printed when `h` times the

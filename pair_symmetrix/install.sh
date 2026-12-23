@@ -80,5 +80,7 @@ if(Kokkos_ENABLE_CUDA)
     \${LAMMPS_SOURCE_DIR}/KOKKOS/pair_symmetrix_nequip_foundation_kokkos.cpp
     PROPERTIES COMPILE_OPTIONS \"--expt-relaxed-constexpr;\$<\$<CONFIG:Release>:--use_fast_math>\")
 endif()
+include(\"$(pwd)/../libsymmetrix/Apple.cmake\")
+symmetrix_lammps_apple()
 ### SYMMETRIX END
 " >> $lammps/cmake/CMakeLists.txt

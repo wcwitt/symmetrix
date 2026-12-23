@@ -1,0 +1,30 @@
+# Eight periodic water molecules. Supply -var model FILE.json with H and O.
+# Override -var style for CPU, and -var steps 0 for a static check.
+variable        style index "symmetrix/mace/polar/metal charge 0 spin 1"
+variable        steps index 5
+
+units           metal
+atom_style      atomic
+atom_modify     map yes
+boundary        p p p
+newton          on
+
+region          cell block 0 4 0 4 0 4 units box
+create_box      2 cell
+create_atoms    2 single 1.60 1.60 2.00 units box
+create_atoms    1 single 2.56 1.60 2.00 units box
+create_atoms    1 single 1.36 2.53 2.00 units box
+mass            1 1.008
+mass            2 15.999
+replicate       2 2 2
+
+pair_style      ${style}
+pair_coeff      * * ${model} H O
+timestep        0.0005
+neighbor        0.25 bin
+neigh_modify    every 1 delay 0 check yes
+velocity        all create 300 42 mom yes dist gaussian
+fix             integrate all nve
+thermo          1
+thermo_style    custom step atoms temp pe ke etotal press
+run             ${steps}

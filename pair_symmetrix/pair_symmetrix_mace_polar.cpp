@@ -25,8 +25,11 @@
 #include "memory.h"
 #include "neigh_list.h"
 #include "neighbor.h"
+#include "update.h"
 
 #include <algorithm>
+#include <chrono>
+#include <limits>
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
@@ -113,6 +116,8 @@ void PairSymmetrixMACEPolar::allocate()
 
 void PairSymmetrixMACEPolar::settings(int narg, char **arg)
 {
+  if (on_metal && comm->nprocs != 1)
+    error->all(FLERR, "pair_style symmetrix/mace/polar/metal requires one MPI process");
   total_charge = 0.0;
   total_spin = 1.0;
   mesh = 0.7;
@@ -120,6 +125,9 @@ void PairSymmetrixMACEPolar::settings(int narg, char **arg)
   direct = false;
   int i = 0;
   while (i < narg) {
+    if (on_metal && strcmp(arg[i], "charge") && strcmp(arg[i], "spin"))
+      error->all(FLERR, "symmetrix/mace/polar/metal accepts charge and spin only; "
+                 "use SYMMETRIX_METAL_POLAR_PROJECTION to select electrostatics");
     if (strcmp(arg[i], "direct") == 0) {
       direct = true;
       ++i;
@@ -145,6 +153,8 @@ void PairSymmetrixMACEPolar::settings(int narg, char **arg)
     error->all(FLERR, "pair_style symmetrix/mace/polar order must be between 4 and {}", MAXORDER);
   if (not (mesh > 0.0))
     error->all(FLERR, "pair_style symmetrix/mace/polar mesh must be positive");
+  if ((on_metal || direct) && strcmp(update->unit_style, "metal") != 0)
+    error->all(FLERR, "{} requires units metal", force->pair_style);
 }
 
 /* ----------------------------------------------------------------------
@@ -161,7 +171,27 @@ void PairSymmetrixMACEPolar::coeff(int narg, char **arg)
                    force->pair_style);
 
   utils::logmesg(lmp, "Loading MACEPolar model from \'{}\' ... ", arg[2]);
-  polar = std::make_unique<MACEPolar>(arg[2]);
+  profile.clear();
+  const std::vector<int> *elements = nullptr;
+  try {
+#ifdef SYMMETRIX_METAL
+    if (on_metal) {
+      metal.reset();
+      metal = make_polar_metal(arg[2]);
+      elements = &metal->atomic_numbers;
+      cutoff = metal->r_cut;
+    } else
+#endif
+    {
+      polar = std::make_unique<MACEPolar>(arg[2]);
+      elements = &polar->atomic_numbers;
+      cutoff = polar->r_cut;
+    }
+  } catch (const std::exception &e) {
+    error->one(FLERR, "{}: {}", force->pair_style, e.what());
+  }
+  profile["metal"] = on_metal;
+  profile["precision_bits"] = on_metal ? 32 : 64;
   utils::logmesg(lmp, "success\n");
 
   mace_types = std::vector<int>();
@@ -170,23 +200,22 @@ void PairSymmetrixMACEPolar::coeff(int narg, char **arg)
     if (iter1 == periodic_table.end())
       error->all(FLERR, "{} does not appear in the periodic table", arg[i]);
     int atomic_number = std::distance(periodic_table.begin(), iter1) + 1;
-    auto iter2 = std::find(polar->atomic_numbers.begin(), polar->atomic_numbers.end(), atomic_number);
-    if (iter2 == polar->atomic_numbers.end())
-      error->all(FLERR, "Problem matching LAMMPS types to MACE types.");
-    int mace_index = std::distance(polar->atomic_numbers.begin(), iter2);
+    auto iter2 = std::find(elements->begin(), elements->end(), atomic_number);
+    if (iter2 == elements->end())
+      error->all(FLERR, "{} is not an element of the PolarMACE model", arg[i]);
+    int mace_index = std::distance(elements->begin(), iter2);
     utils::logmesg(lmp, "  mapping LAMMPS type {} ({}) to MACE type {}\n", i-2, arg[i], mace_index);
     mace_types.push_back(mace_index);
   }
 
-  comm_forward = 4*polar->num_edge_channels;
-  comm_reverse = 4*polar->num_edge_channels;
-
-  density = {{polar->density_sigma}, {polar->density_a}};
-  features = {polar->feature_sigmas, polar->feature_a};
-  if (2*features.sigma.size() > MAXCH)
-    error->all(FLERR, "pair_style symmetrix/mace/polar supports up to {} feature widths", MAXCH/2);
-  if (comm->nprocs > 1)
-    polar->allreduce = [this] (double *x, int n) { MPI_Allreduce(MPI_IN_PLACE, x, n, MPI_DOUBLE, MPI_SUM, world); };
+  if (!on_metal) {
+    density = {{polar->density_sigma}, {polar->density_a}};
+    features = {polar->feature_sigmas, polar->feature_a};
+    if (2*features.sigma.size() > MAXCH)
+      error->all(FLERR, "pair_style symmetrix/mace/polar supports up to {} feature widths", MAXCH/2);
+    if (comm->nprocs > 1)
+      polar->allreduce = [this] (double *x, int n) { MPI_Allreduce(MPI_IN_PLACE, x, n, MPI_DOUBLE, MPI_SUM, world); };
+  }
 
   for (int i=1; i<atom->ntypes+1; i++)
     for (int j=i; j<atom->ntypes+1; j++)
@@ -201,7 +230,7 @@ double PairSymmetrixMACEPolar::init_one(int i, int j)
 {
   if (setflag[i][j] == 0) error->all(FLERR, "All pair coeffs are not set");
 
-  return polar->r_cut;
+  return cutoff;
 }
 
 /* ----------------------------------------------------------------------
@@ -216,7 +245,10 @@ void PairSymmetrixMACEPolar::init_style()
   if (domain->dimension != 3 or not (domain->xperiodic and domain->yperiodic and domain->zperiodic))
     error->all(FLERR, "pair_style symmetrix/mace/polar requires a 3d cell periodic in every direction");
 
+  // A repeated pair_style command can switch the CPU between direct and mesh.
+  comm_forward = comm_reverse = (on_metal || direct) ? 0 : 4*polar->num_edge_channels;
   neighbor->add_request(this, NeighConst::REQ_FULL);
+  if (on_metal) return;
 
   polar->features_hook = nullptr;
   polar->features_reverse_hook = nullptr;
@@ -279,45 +311,117 @@ void PairSymmetrixMACEPolar::unpack_reverse_comm(int n, int *list, double *buf)
 
 /* ---------------------------------------------------------------------- */
 
+void *PairSymmetrixMACEPolar::extract(const char *name, int &dim)
+{
+  if (strncmp(name, "symmetrix_", 10)) return nullptr;
+  auto it = profile.find(name + 10);
+  if (it != profile.end()) {
+    dim = 0;
+    return &it->second;
+  }
+#ifdef SYMMETRIX_METAL
+  if (metal) {
+    auto entry = metal->profile.find(name + 10);
+    if (entry != metal->profile.end()) {
+      dim = 0;
+      return &entry->second;
+    }
+  }
+#endif
+  return nullptr;
+}
+
+/* ---------------------------------------------------------------------- */
+
 void PairSymmetrixMACEPolar::compute(int eflag, int vflag)
 {
   ev_init(eflag, vflag);
+  if (vflag_atom)
+    error->all(FLERR, "Atomic virials not yet supported by pair_style symmetrix/mace/polar.");
 
-  const double r_cut_squared = polar->r_cut*polar->r_cut;
+  using Clock = std::chrono::steady_clock;
+  const auto start = Clock::now();
+  const bool local = on_metal || direct;
+  const double r_cut_squared = cutoff*cutoff;
   const int num_nodes = list->inum;
   if (num_nodes != atom->nlocal)
     error->one(FLERR, "pair_style symmetrix/mace/polar needs every local atom in its neighbor list");
+  if (local && num_nodes == 0) return;
 
-  // populate neighbor list variables
+  // Single-process evaluators index hidden features by row in ilist. An
+  // image and its owner share features but have different edge vectors.
   node_types.resize(num_nodes);
   num_neigh.resize(num_nodes);
   node_i.resize(num_nodes);
-  positions.resize(3*num_nodes);
-  neigh_types.clear();
-  neigh_j.clear();
-  xyz.clear();
-  r.clear();
-  for (int ii=0; ii<num_nodes; ii++) {
-    const int i = list->ilist[ii];
+  positions.resize(3L*num_nodes);
+  if (local) owner.resize(num_nodes + atom->nghost);
+  for (int ii=0; ii<num_nodes; ++ii) {
+    // The distributed residual and its adjoint use local atom indices
+    // for rows alongside the communicated ghost features.
+    const int i = local ? list->ilist[ii] : ii;
     node_i[ii] = i;
+    if (local) owner[i] = ii;
     node_types[ii] = mace_types[atom->type[i]-1];
-    for (int a=0; a<3; ++a)
+    for (int a=0; a<3; ++a) {
+      if (!std::isfinite(atom->x[i][a]))
+        error->one(FLERR, "{} found non-finite atom coordinates", force->pair_style);
       positions[3*ii+a] = atom->x[i][a];
-    int* jlist = list->firstneigh[i];
-    num_neigh[ii] = 0;
-    for (int jj=0; jj<list->numneigh[i]; jj++) {
-      const int j = (jlist[jj] & NEIGHMASK);
-      const double dx = atom->x[j][0] - atom->x[i][0];
-      const double dy = atom->x[j][1] - atom->x[i][1];
-      const double dz = atom->x[j][2] - atom->x[i][2];
+    }
+  }
+  if (local) {
+    for (int g=num_nodes; g<num_nodes+atom->nghost; ++g) {
+      const int i = atom->map(atom->tag[g]);
+      if (i < 0 || i >= num_nodes)
+        error->one(FLERR, "PolarMACE ghost atom has no local owner");
+      owner[g] = owner[i];
+    }
+  }
+
+  // Count first so threads can fill disjoint, contiguous slices of the
+  // directed edge list. Filter at the physical cutoff on every step.
+  double **x = atom->x;
+#pragma omp parallel for schedule(static) if(num_nodes >= 256)
+  for (int ii=0; ii<num_nodes; ++ii) {
+    const int i = node_i[ii];
+    int count = 0;
+    for (int jj=0; jj<list->numneigh[i]; ++jj) {
+      const int j = list->firstneigh[i][jj] & NEIGHMASK;
+      const double dx = x[j][0] - x[i][0];
+      const double dy = x[j][1] - x[i][1];
+      const double dz = x[j][2] - x[i][2];
+      if (dx*dx + dy*dy + dz*dz < r_cut_squared) ++count;
+    }
+    num_neigh[ii] = count;
+  }
+  offsets.resize(num_nodes+1);
+  offsets[0] = 0;
+  for (int ii=0; ii<num_nodes; ++ii) {
+    if (num_neigh[ii] > std::numeric_limits<int>::max() - offsets[ii])
+      error->one(FLERR, "Too many PolarMACE edges on this process");
+    offsets[ii+1] = offsets[ii]+num_neigh[ii];
+  }
+  const int edges = offsets[num_nodes];
+  neigh_types.resize(edges);
+  neigh_j.resize(edges);
+  xyz.resize(3L*edges);
+  r.resize(edges);
+#pragma omp parallel for schedule(static) if(num_nodes >= 256)
+  for (int ii=0; ii<num_nodes; ++ii) {
+    const int i = node_i[ii];
+    int e = offsets[ii];
+    for (int jj=0; jj<list->numneigh[i]; ++jj) {
+      const int j = list->firstneigh[i][jj] & NEIGHMASK;
+      const double dx = x[j][0] - x[i][0];
+      const double dy = x[j][1] - x[i][1];
+      const double dz = x[j][2] - x[i][2];
       const double r_squared = dx*dx + dy*dy + dz*dz;
-      if (r_squared < r_cut_squared) {
-        num_neigh[ii] += 1;
-        neigh_j.push_back(j);
-        neigh_types.push_back(mace_types[atom->type[j]-1]);
-        xyz.insert(xyz.end(), {dx, dy, dz});
-        r.push_back(std::sqrt(r_squared));
-      }
+      if (!(r_squared < r_cut_squared)) continue;
+      neigh_j[e] = local ? owner[j] : j;
+      neigh_types[e] = mace_types[atom->type[j]-1];
+      xyz[3L*e] = dx;
+      xyz[3L*e+1] = dy;
+      xyz[3L*e+2] = dz;
+      r[e++] = std::sqrt(r_squared);
     }
   }
   const double* h = domain->h;
@@ -326,65 +430,93 @@ void PairSymmetrixMACEPolar::compute(int eflag, int vflag)
     grid_box();
     grid_particles();
   }
+  const auto ready = Clock::now();
+  profile["graph_s"] += std::chrono::duration<double>(ready - start).count();
+  profile["edges"] = edges;
+  profile["lammps_grid"] = grid;
 
-  // ----- begin mace evaluation -----
-
+  const double *energy, *edge, *position, *W;
   try {
-    polar->compute_first_layer(num_nodes, node_types, num_neigh, neigh_types, xyz, r);
+#ifdef SYMMETRIX_METAL
+    if (on_metal) {
+      energies.resize(num_nodes);
+      edge_force.resize(3L*edges);
+      position_force.resize(3L*num_nodes);
+      metal->compute(node_types, num_neigh, neigh_j, neigh_types, xyz, r, positions, cell,
+                     total_charge, total_spin, energies.data(), edge_force.data(), position_force.data(),
+                     metal_virial.data());
+      energy = energies.data();
+      edge = edge_force.data();
+      position = position_force.data();
+      W = metal_virial.data();
+    } else
+#endif
+    {
+      if (direct) {
+        polar->compute_node_energies_forces(num_nodes, node_types, num_neigh, neigh_j, neigh_types, xyz, r,
+                                          positions, cell, total_charge, total_spin);
+      } else {
+        polar->compute_first_layer(num_nodes, node_types, num_neigh, neigh_types, xyz, r);
 
-    H1e.resize((atom->nlocal+atom->nghost)*comm_forward);
-    for (int ii=0; ii<num_nodes; ++ii)
-      std::copy_n(polar->H1e.data()+ii*comm_forward, comm_forward, H1e.data()+node_i[ii]*comm_forward);
-    comm->forward_comm(this);
-    polar->H1e = H1e;
+        H1e.resize((atom->nlocal+atom->nghost)*comm_forward);
+        for (int ii=0; ii<num_nodes; ++ii)
+          std::copy_n(polar->H1e.data()+ii*comm_forward, comm_forward, H1e.data()+node_i[ii]*comm_forward);
+        comm->forward_comm(this);
+        polar->H1e = H1e;
 
-    polar->compute_second_layer(num_nodes, node_types, num_neigh, neigh_j, neigh_types, r);
-    polar->compute_readouts(num_nodes, node_types);
-    polar->compute_charges(num_nodes, node_types, positions, cell, total_charge, total_spin);
-    polar->reverse_charges(num_nodes);
-    polar->reverse_second_layer(num_nodes, node_types, num_neigh, neigh_j, neigh_types, xyz, r);
+        polar->compute_second_layer(num_nodes, node_types, num_neigh, neigh_j, neigh_types, r);
+        polar->compute_readouts(num_nodes, node_types);
+        polar->compute_charges(num_nodes, node_types, positions, cell, total_charge, total_spin);
+        polar->reverse_charges(num_nodes);
+        polar->reverse_second_layer(num_nodes, node_types, num_neigh, neigh_j, neigh_types, xyz, r);
 
-    H1e_adj = polar->H1e_adj;
-    comm->reverse_comm(this);
-    polar->H1e_adj = H1e_adj;
+        H1e_adj = polar->H1e_adj;
+        comm->reverse_comm(this);
+        polar->H1e_adj = H1e_adj;
 
-    polar->reverse_first_layer(num_nodes, node_types, num_neigh, neigh_types, xyz, r);
+        polar->reverse_first_layer(num_nodes, node_types, num_neigh, neigh_types, xyz, r);
+      }
+      energy = polar->node_energies.data();
+      edge = polar->node_forces.data();
+      position = polar->position_forces.data();
+      W = polar->virial.data();
+      if (comm->nprocs == 1) {
+        const auto &q = polar->q.back();
+        double charge = 0;
+        for (int i=0; i<num_nodes; ++i) charge += q[8L*i] + q[8L*i+1];
+        profile["total_charge"] = charge;
+      }
+    }
   } catch (LAMMPSException &) {
     throw;
-  } catch (std::exception &e) {
-    error->one(FLERR, "pair_style symmetrix/mace/polar: {}", e.what());
+  } catch (const std::exception &e) {
+    error->one(FLERR, "{}: {}", force->pair_style, e.what());
   }
 
-  // ----- end mace evaluation -----
-
-  if (eflag_global)
-    for (int ii=0; ii<num_nodes; ++ii)
-      eng_vdwl += polar->node_energies[ii];
-
-  if (eflag_atom)
-    for (int ii=0; ii<num_nodes; ++ii)
-      eatom[node_i[ii]] = polar->node_energies[ii];
-
-  int ij = 0;
+  const auto evaluated = Clock::now();
+  profile["evaluate_s"] += std::chrono::duration<double>(evaluated - ready).count();
+  // Local edges scatter to owners exactly once. Distributed edges scatter
+  // to ghost indices and use the normal LAMMPS reverse communication.
   for (int ii=0; ii<num_nodes; ++ii) {
     const int i = node_i[ii];
-    for (int a=0; a<3; ++a)
-      atom->f[i][a] += polar->position_forces[3*ii+a];
-    for (int jj=0; jj<num_neigh[ii]; ++jj) {
+    if (eflag_global) eng_vdwl += energy[ii];
+    if (eflag_atom) eatom[i] += energy[ii];
+    double f[3] = {position[3*ii], position[3*ii+1], position[3*ii+2]};
+    for (int e=offsets[ii]; e<offsets[ii+1]; ++e) {
+      const int j = local ? node_i[neigh_j[e]] : neigh_j[e];
       for (int a=0; a<3; ++a) {
-        atom->f[i][a] -= polar->node_forces[3*ij+a];
-        atom->f[neigh_j[ij]][a] += polar->node_forces[3*ij+a];
+        f[a] -= edge[3L*e+a];
+        atom->f[j][a] += edge[3L*e+a];
       }
-      ij += 1;
     }
+    for (int a=0; a<3; ++a) atom->f[i][a] += f[a];
   }
-
+  // Both backends already include the edge and reciprocal virials.
   if (vflag_global)
     for (int k=0; k<6; ++k)
-      virial[k] += polar->virial[k];
-
-  if (vflag_atom)
-    error->all(FLERR, "Atomic virials not yet supported by pair_style symmetrix/mace/polar.");
+      virial[k] += W[k];
+  ++profile["calls"];
+  profile["reduce_s"] += std::chrono::duration<double>(Clock::now() - evaluated).count();
 }
 
 /* ----------------------------------------------------------------------

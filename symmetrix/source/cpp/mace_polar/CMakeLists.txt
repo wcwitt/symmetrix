@@ -1,6 +1,12 @@
 # The PolarMACE GPU evaluator (libsymmetrix/source/mace_polar_cuda.cpp) as the module _mace_polar. It uses CUDA and
 # cuBLAS only, so it is built whenever CUDA is found, with or without Kokkos. The CPU evaluator is
 # symmetrix.MACEPolar in the main module.
+if(SYMMETRIX_METAL)
+  pybind11_add_module(_mace_polar_metal MODULE metal.cpp)
+  target_link_libraries(_mace_polar_metal PRIVATE symmetrix)
+  symmetrix_metal_target(_mace_polar_metal mace_polar)
+  install(TARGETS _mace_polar_metal DESTINATION symmetrix)
+endif()
 include(CheckLanguage)
 check_language(CUDA)
 if(CMAKE_CUDA_COMPILER)

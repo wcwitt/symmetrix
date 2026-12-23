@@ -15,6 +15,9 @@
 // clang-format off
 PairStyle(symmetrix/mace/foundation,PairSymmetrixMACEFoundation<double>);
 PairStyle(symmetrix/mace/foundation/float32,PairSymmetrixMACEFoundation<float>);
+#ifdef SYMMETRIX_METAL
+PairStyle(symmetrix/mace/foundation/metal,PairSymmetrixMACEFoundationMetal);
+#endif
 // clang-format on
 #else
 
@@ -24,11 +27,16 @@ PairStyle(symmetrix/mace/foundation/float32,PairSymmetrixMACEFoundation<float>);
 #include "pair.h"
 
 #include <array>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
 template <class Precision> class MACEFoundation;
+
+#ifdef SYMMETRIX_METAL
+namespace mace_foundation { struct MetalEngine; }
+#endif
 
 namespace LAMMPS_NS {
 
@@ -41,6 +49,7 @@ class PairSymmetrixMACEFoundation : public Pair {
 
   void compute(int, int) override;
   void settings(int, char **) override;
+  void *extract(const char *, int &) override;
   void coeff(int, char **) override;
   double init_one(int, int) override;
   void init_style() override;
@@ -53,6 +62,13 @@ class PairSymmetrixMACEFoundation : public Pair {
 
   std::unique_ptr<MACEFoundation<Precision>> mace;
   std::vector<int> mace_types;
+  std::map<std::string, double> profile;
+  bool use_metal = false;
+#ifdef SYMMETRIX_METAL
+  std::unique_ptr<mace_foundation::MetalEngine> metal;
+  bool gather = false;
+  std::vector<std::array<double, 6>> node_virial;
+#endif
   bool exchange = false;
   int nlocal = 0;
   int nall = 0;
@@ -70,6 +86,13 @@ class PairSymmetrixMACEFoundation : public Pair {
                        "Rf", "Db", "Sg", "Bh", "Hs", "Mt", "Ds", "Rg", "Cn", "Nh", "Fl", "Mc", "Lv", "Ts", "Og"};
 };
 
+
+#ifdef SYMMETRIX_METAL
+class PairSymmetrixMACEFoundationMetal : public PairSymmetrixMACEFoundation<float> {
+ public:
+  explicit PairSymmetrixMACEFoundationMetal(class LAMMPS *);
+};
+#endif
 
 }    // namespace LAMMPS_NS
 

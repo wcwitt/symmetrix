@@ -83,16 +83,16 @@ constexpr bool coupled(int l1, int l2, int l3, int m1, int m2)
     return false;
 }
 
-template <class Precision, class Ins, int L1, int L2, int L3, int M0>
+template <class Precision, class Ins, int L1, int L2, int L3, int M0, class Acc>
 void forward_rows(const Ins& k, int nb, const Precision* Rb, int nf, const Precision* Y, int num_lm, const int* jr,
-                  const Precision* X, int xs, Precision* Z)
+                  const Precision* X, int xs, Acc* Z)
 {
     constexpr int N1 = 2*L1+1;
     constexpr int N2 = 2*L2+1;
     constexpr int MB = N1*N2 <= 9 ? N1 : N1 % 3 == 0 and 3*N2 <= 9 ? 3 : 1;
     const int mul = k.mul;
     for (int c = 0; c < mul; c += V) {
-        Precision acc[MB][N2][V];
+        Acc acc[MB][N2][V];
         for (int b = 0; b < MB; ++b)
             for (int m2 = 0; m2 < N2; ++m2)
 #pragma omp simd
@@ -126,9 +126,12 @@ void forward_rows(const Ins& k, int nb, const Precision* Rb, int nf, const Preci
 
 template <class Precision, class Ins, int L1, int L2, int L3>
 void forward_ins(const Ins& k, int nb, const Precision* Rb, int nf, const Precision* Y, int num_lm, const int* jr,
-                 const Precision* X, int xs, Precision* Z)
+                 const Precision* X, int xs, Precision* Z, double* wide)
 {
-    forward_rows<Precision, Ins, L1, L2, L3, 0>(k, nb, Rb, nf, Y, num_lm, jr, X, xs, Z);
+    if (wide)
+        forward_rows<Precision, Ins, L1, L2, L3, 0>(k, nb, Rb, nf, Y, num_lm, jr, X, xs, wide);
+    else
+        forward_rows<Precision, Ins, L1, L2, L3, 0>(k, nb, Rb, nf, Y, num_lm, jr, X, xs, Z);
 }
 
 template <class Precision, class Ins, int L1, int L2, int L3>
@@ -222,6 +225,7 @@ using Floats = std::vector<Precision, Uninit<Precision>>;
 struct Weight { std::vector<Precision> w, tw; };
 
 NequIPFoundation(const std::string& filename, const std::string& prefix);
+bool precise = false;  // Optional higher-accuracy forward reductions for FP32 inference.
 
 // Basic model information
 int num_elements;
@@ -262,7 +266,7 @@ Floats Y, Y_adj;
 // Layers
 struct Instruction;
 using Forward = void (*)(const Instruction&, int, const Precision*, int, const Precision*, int, const int*,
-                         const Precision*, int, Precision*);
+                         const Precision*, int, Precision*, double*);
 using Reverse = void (*)(const Instruction&, int, const Precision*, const Precision*, int, const Precision*, int,
                          const int*, const Precision*, int, const Precision*, Precision*, int, Precision*, Precision*);
 struct Term { int z, m3; Precision c; };
@@ -298,7 +302,7 @@ std::vector<double> per_type_scale, per_type_shift;
 struct Product { int m, n, k; const Precision* a; int lda; const Precision* b; Precision* c; int ldc; bool add; };
 std::vector<Product> queue;
 void gemm(bool, int, int, int, const Precision*, int, const Weight&, Precision*, int, bool);
-void products();
+void products(bool wide = false);
 void set_weight(Weight&, const double*, long, long);
 
 // Initializer
@@ -351,11 +355,14 @@ void NequIPFoundation<Precision>::compute_layer(const int t)
         {
             std::vector<Precision> Rb((long)EB*nf);
             std::vector<Precision> Z(L.z_width);
+            // Preserve the sum across neighbour blocks. Round once before coupling.
+            std::vector<double> wide(precise ? L.z_width : 0);
 #pragma omp for schedule(dynamic, 1)
             for (int n = 0; n < N; ++n) {
                 const int e0 = start[n];
                 const int ne = start[n + 1] - e0;
-                std::fill(Z.begin(), Z.end(), Precision(0));
+                if (precise) std::fill(wide.begin(), wide.end(), 0.0);
+                else std::fill(Z.begin(), Z.end(), Precision(0));
                 for (int b0 = 0; b0 < ne; b0 += EB) {
                     const int nb = std::min(EB, ne - b0);
                     for (int i = 0; i < nb; ++i) {
@@ -372,8 +379,10 @@ void NequIPFoundation<Precision>::compute_layer(const int t)
                     for (const auto& k : L.instructions)
                         k.forward(k, nb, Rb.data(), nf, Y.data() + (e0 + b0)*(long)num_lm, num_lm,
                                   neigh_rows.data() + e0 + b0, first ? ones.data() : X[t].data() + NR*L.H_offset[k.l1],
-                                  first ? 0 : (2*k.l1+1)*k.mul, Z.data() + k.zoff);
+                                  first ? 0 : (2*k.l1+1)*k.mul, Z.data() + k.zoff,
+                                  precise ? wide.data() + k.zoff : nullptr);
                 }
+                if (precise) std::copy(wide.begin(), wide.end(), Z.begin());
                 for (const auto& k : L.instructions) {
                     Precision* out = Phi.data() + N*L.Phi_offset[k.l3] + (long)n*(2*k.l3+1)*L.Phi_mul[k.l3] + k.col;
                     for (int m3 = 0; m3 < 2*k.l3+1; ++m3)
@@ -397,7 +406,7 @@ void NequIPFoundation<Precision>::compute_layer(const int t)
             if (L.A_mul[l] > 0)
                 gemm(false, N*(2*l+1), L.A_mul[l], L.Phi_mul[l], Phi.data() + N*L.Phi_offset[l], L.Phi_mul[l],
                      L.A_weights[l], A[t].data() + N*L.A_offset[l], L.A_mul[l], false);
-        products();
+        products(precise);
         if (not L.A_sc_weights.empty()) {
             for (const auto& [n0, n1, a] : segments)
                 for (int l = 0; l <= l_max; ++l)
@@ -405,7 +414,7 @@ void NequIPFoundation<Precision>::compute_layer(const int t)
                         gemm(false, (n1 - n0)*(2*l+1), L.A_mul[l], L.H_mul[l],
                              H.data() + N*L.H_offset[l] + (long)n0*(2*l+1)*L.H_mul[l], L.H_mul[l], L.A_sc_weights[l][a],
                              A[t].data() + N*L.A_offset[l] + (long)n0*(2*l+1)*L.A_mul[l], L.A_mul[l], true);
-            products();
+            products(precise);
         }
     }
 
@@ -441,7 +450,7 @@ void NequIPFoundation<Precision>::compute_layer(const int t)
         for (int l = 0; l <= l_max; ++l)
             gemm(false, N*(2*l+1), Ln.H_mul[l], Ln.H_mul[l], H.data() + N*Ln.H_offset[l], Ln.H_mul[l], Ln.X_weights[l],
                  X[t + 1].data() + NR*Ln.H_offset[l], Ln.H_mul[l], false);
-        products();
+        products(precise);
     }
 }
 
@@ -934,29 +943,39 @@ void NequIPFoundation<Precision>::load(const std::string& filename, const std::s
 }
 
 template <class Precision>
-void NequIPFoundation<Precision>::products()
+void NequIPFoundation<Precision>::products(bool wide)
 {
 #pragma omp parallel
-    for (const auto& [m, n, k, A, lda, B, C, ldc, add] : queue)
+    for (const auto& product : queue) {
+        const int m=product.m, n=product.n, k=product.k, lda=product.lda, ldc=product.ldc;
+        const auto *A=product.a, *B=product.b;
+        auto *C=product.c;
+        const bool add=product.add;
 #pragma omp for collapse(2) schedule(static) nowait
         for (int i0 = 0; i0 < m; i0 += 6)
             for (int j0 = 0; j0 < n; j0 += 16) {
                 const Precision* a[6];
                 for (int r = 0; r < 6; ++r) a[r] = A + (long)std::min(i0 + r, m - 1)*lda;
                 const Precision* b = B + (long)j0*k;
-                Precision c[6][16] = {};
-                for (int q = 0; q < k; ++q)
-                    for (int r = 0; r < 6; ++r)
+                auto tile = [&](auto zero) {
+                    using Acc = decltype(zero);
+                    Acc c[6][16] = {};
+                    for (int q = 0; q < k; ++q)
+                        for (int r = 0; r < 6; ++r)
 #pragma omp simd
-                        for (int j = 0; j < 16; ++j) c[r][j] += a[r][q]*b[q*16 + j];
-                for (int r = 0; r < std::min(6, m - i0); ++r) {
-                    Precision* o = C + (long)(i0 + r)*ldc + j0;
-                    if (add)
-                        for (int j = 0; j < 16; ++j) o[j] += c[r][j];
-                    else
-                        std::copy_n(c[r], 16, o);
-                }
+                            for (int j = 0; j < 16; ++j) c[r][j] += Acc(a[r][q])*Acc(b[q*16 + j]);
+                    for (int r = 0; r < std::min(6, m - i0); ++r) {
+                        Precision* o = C + (long)(i0 + r)*ldc + j0;
+                        if (add)
+                            for (int j = 0; j < 16; ++j) o[j] += Precision(c[r][j]);
+                        else
+                            std::copy_n(c[r], 16, o);
+                    }
+                };
+                if (wide) tile(0.0);
+                else tile(Precision(0));
             }
+    }
     queue.clear();
 }
 

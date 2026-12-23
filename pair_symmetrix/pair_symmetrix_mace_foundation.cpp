@@ -18,17 +18,48 @@
 #include "error.h"
 #include "force.h"
 #include "mace_foundation.hpp"
+#ifdef SYMMETRIX_METAL
+#include "metal_evaluators.hpp"
+#endif
 #include "memory.h"
 #include "neigh_list.h"
 #include "neigh_request.h"
 #include "neighbor.h"
+#include "update.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <type_traits>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 
 using namespace LAMMPS_NS;
+using PairClock = std::chrono::steady_clock;
+
+#ifdef SYMMETRIX_METAL
+PairSymmetrixMACEFoundationMetal::PairSymmetrixMACEFoundationMetal(LAMMPS *lmp)
+  : PairSymmetrixMACEFoundation<float>(lmp)
+{
+  use_metal = true;
+}
+#endif
+
+template <typename Precision>
+void *PairSymmetrixMACEFoundation<Precision>::extract(const char *name, int &dim)
+{
+  const std::string key(name);
+  if (key.compare(0, 10, "symmetrix_") != 0) return nullptr;
+  const auto found = profile.find(key.substr(10));
+  if (found == profile.end()) return nullptr;
+  dim = 0;
+  return &found->second;
+}
 
 /* ---------------------------------------------------------------------- */
 
@@ -57,8 +88,10 @@ PairSymmetrixMACEFoundation<Precision>::~PairSymmetrixMACEFoundation()
 
 template <typename Precision>
 void PairSymmetrixMACEFoundation<Precision>::compute(int eflag, int vflag)
-{
+try {
+  const auto begin = PairClock::now();
   ev_init(eflag, vflag);
+  if (use_metal && atom->nlocal == 0) return;
   if (vflag_atom) error->all(FLERR, "Atomic virials not yet supported by pair_style {}", force->pair_style);
 
   // nodes
@@ -69,7 +102,12 @@ void PairSymmetrixMACEFoundation<Precision>::compute(int eflag, int vflag)
     nall = atom->nlocal + atom->nghost;
     if (inum != nlocal) error->one(FLERR, "{} needs every local atom in the neighbor list", force->pair_style);
     mace->elem_all.resize(nall);
-    for (int i = 0; i < nall; ++i) mace->elem_all[i] = mace_types[atom->type[i] - 1];
+    for (int i = 0; i < nall; ++i) {
+      const auto *x = atom->x[i];
+      if (!std::isfinite(x[0]) || !std::isfinite(x[1]) || !std::isfinite(x[2]))
+        error->one(FLERR, "{} found non-finite atom coordinates", force->pair_style);
+      mace->elem_all[i] = mace_types[atom->type[i] - 1];
+    }
     mace->atom_of_node.clear();
     mace->segments.clear();
     for (int t = 0; t < T; ++t) {
@@ -95,7 +133,7 @@ void PairSymmetrixMACEFoundation<Precision>::compute(int eflag, int vflag)
       if (owner < 0 or owner >= nlocal) error->one(FLERR, "{}: a ghost atom has no local owner", force->pair_style);
       mace->row_of_atom[i] = mace->row_of_atom[owner];
     }
-    mace->locks.reset(new std::atomic_flag[mace->NR]());
+    if (!use_metal) mace->locks.reset(new std::atomic_flag[mace->NR]());
   }
 
   // edges
@@ -138,7 +176,10 @@ void PairSymmetrixMACEFoundation<Precision>::compute(int eflag, int vflag)
     mace->geometry.resize(4*E);
     mace->neigh_indices.resize(E);
     mace->row_pair.resize(2*E);
-    mace->edge_forces.resize(3*E);
+#ifdef SYMMETRIX_METAL
+    auto *locations = metal ? metal->locations(E) : nullptr;
+#endif
+    if (!use_metal) mace->edge_forces.resize(3*E);
 #pragma omp parallel reduction(||:short_pair)
     {
     std::vector<int> off(T);
@@ -153,10 +194,21 @@ void PairSymmetrixMACEFoundation<Precision>::compute(int eflag, int vflag)
             double dz;
             const int j = candidate(i, c, dx, dy, dz);
             const double r2 = dx*dx + dy*dy + dz*dz;
-            if (r2 >= r_cut2) continue;
+            if (!(r2 < r_cut2)) continue;
             const int b = mace->elem_all[j];
             const int e = off[b]++;
             const double r = std::sqrt(r2);
+            if (r < mace->r_min) {
+                short_pair = true;
+                continue;
+            }
+#ifdef SYMMETRIX_METAL
+            if (locations) {
+                const double u = (r - mace->r_min)/mace->h;
+                const int k = std::clamp(int(u), 0, mace->K - 1);
+                locations[e] = {k, float(u - k - 0.5)};
+            }
+#endif
             const int p = mace->ordered ? a*T + b : pair_index(a, b, T);
             mace->geometry[4*e] = Precision(dz/r);
             mace->geometry[4*e+1] = Precision(dx/r);
@@ -165,52 +217,100 @@ void PairSymmetrixMACEFoundation<Precision>::compute(int eflag, int vflag)
             mace->neigh_indices[e] = j;
             mace->row_pair[2*e] = mace->row_of_atom[j];
             mace->row_pair[2*e+1] = p;
-            if (r < mace->r_min) short_pair = true;
         }
     }
     }
     if (short_pair) error->one(FLERR, "{}: a pair is closer than the model's r_min", force->pair_style);
   }
 
-  with_preset(mace->num_channels, mace->L_max, mace->num_channels_node, [&](auto s) {
-    this->template compute_node_energies_forces<decltype(s)>();
-  });
+  const auto prepared = PairClock::now();
+  const double host_graph = std::chrono::duration<double>(prepared - begin).count();
+  profile["graph_s"] += host_graph;
+  profile["host_graph_s"] += host_graph;
+  profile["edges"] = mace->start.back();
+  const Precision *edge = nullptr;
+#ifdef SYMMETRIX_METAL
+  if constexpr (std::is_same_v<Precision, float>) {
+    if (metal) edge = metal->run(*mace, profile);
+  }
+#endif
+  if (!use_metal) {
+    with_preset(mace->num_channels, mace->L_max, mace->num_channels_node, [&](auto s) {
+      this->template compute_node_energies_forces<decltype(s)>();
+    });
+    edge = mace->edge_forces.data();
+  }
+  const auto evaluated = PairClock::now();
+  profile["compute_s"] += std::chrono::duration<double>(evaluated - prepared).count();
 
-  // forces
-  {
-    double** f = atom->f;
-    double energy = 0;
-    double vir[6] = {};
+  double **f = atom->f;
+  double energy = 0;
+  double vir[6] = {};
+  auto add_virial = [&](double *v, int e, double f0, double f1, double f2) {
+    const double dx = double(mace->geometry[4*e+1])*mace->geometry[4*e+3];
+    const double dy = double(mace->geometry[4*e+2])*mace->geometry[4*e+3];
+    const double dz = double(mace->geometry[4*e])*mace->geometry[4*e+3];
+    v[0] += dx*f0;
+    v[1] += dy*f1;
+    v[2] += dz*f2;
+    v[3] += 0.5*(dx*f1 + dy*f0);
+    v[4] += 0.5*(dx*f2 + dz*f0);
+    v[5] += 0.5*(dy*f2 + dz*f1);
+  };
+
+#if defined(SYMMETRIX_METAL) && defined(_OPENMP)
+  // The transpose indexes owner rows, so this path never writes to ghost atoms.
+  if (gather && mace->N >= 512 && omp_get_max_threads() > 1) {
+    if (vflag_global) node_virial.resize(mace->N);
+#pragma omp parallel for schedule(static)
     for (int nn = 0; nn < mace->N; ++nn) {
-        const int i = mace->atom_of_node[nn];
-        energy += mace->node_energies[nn];
-        if (eflag_atom) eatom[i] += mace->node_energies[nn];
-        for (int e = mace->start[nn]; e < mace->start[nn + 1]; ++e) {
-            const int j = mace->neigh_indices[e];
-            const double f0 = mace->edge_forces[3*e];
-            const double f1 = mace->edge_forces[3*e+1];
-            const double f2 = mace->edge_forces[3*e+2];
-            f[j][0] += f0;
-            f[j][1] += f1;
-            f[j][2] += f2;
-            f[i][0] -= f0;
-            f[i][1] -= f1;
-            f[i][2] -= f2;
-            const double dx = double(mace->geometry[4*e+1])*mace->geometry[4*e+3];
-            const double dy = double(mace->geometry[4*e+2])*mace->geometry[4*e+3];
-            const double dz = double(mace->geometry[4*e])*mace->geometry[4*e+3];
-            vir[0] += dx*f0;
-            vir[1] += dy*f1;
-            vir[2] += dz*f2;
-            vir[3] += 0.5*(dx*f1 + dy*f0);
-            vir[4] += 0.5*(dx*f2 + dz*f0);
-            vir[5] += 0.5*(dy*f2 + dz*f1);
+      double force_sum[3] = {};
+      if (vflag_global) node_virial[nn].fill(0.);
+      for (int e = mace->start[nn]; e < mace->start[nn+1]; ++e) {
+        for (int d = 0; d < 3; ++d) force_sum[d] -= edge[3*e+d];
+        if (vflag_global) add_virial(node_virial[nn].data(), e, edge[3*e], edge[3*e+1], edge[3*e+2]);
+      }
+      for (int q = metal->sender_start[nn]; q < metal->sender_start[nn+1]; ++q) {
+        const int e = metal->sender_edges[q].edge;
+        for (int d = 0; d < 3; ++d) force_sum[d] += edge[3*e+d];
+      }
+      const int i = mace->atom_of_node[nn];
+      for (int d = 0; d < 3; ++d) f[i][d] += force_sum[d];
+    }
+    if (vflag_global)
+      for (const auto &v : node_virial)
+        for (int q = 0; q < 6; ++q) vir[q] += v[q];
+    ++profile["gather_calls"];
+  } else
+#endif
+  {
+    for (int nn = 0; nn < mace->N; ++nn) {
+      const int i = mace->atom_of_node[nn];
+      for (int e = mace->start[nn]; e < mace->start[nn+1]; ++e) {
+        const int j = mace->neigh_indices[e];
+        for (int d = 0; d < 3; ++d) {
+          f[j][d] += edge[3*e+d];
+          f[i][d] -= edge[3*e+d];
         }
+        if (vflag_global) add_virial(vir, e, edge[3*e], edge[3*e+1], edge[3*e+2]);
+      }
+    }
+  }
+  if (eflag_global || eflag_atom) {
+    for (int nn = 0; nn < mace->N; ++nn) {
+      energy += mace->node_energies[nn];
+      if (eflag_atom) eatom[mace->atom_of_node[nn]] += mace->node_energies[nn];
     }
     if (eflag_global) eng_vdwl += energy;
-    if (vflag_global)
-        for (int q = 0; q < 6; ++q) virial[q] += vir[q];
   }
+  if (vflag_global)
+    for (int q = 0; q < 6; ++q) virial[q] += vir[q];
+  profile["reduce_s"] += std::chrono::duration<double>(PairClock::now() - evaluated).count();
+  ++profile["calls"];
+} catch (const LAMMPSException &) {
+  throw;
+} catch (const std::exception &e) {
+  error->one(FLERR, "{}: {}", force->pair_style, e.what());
 }
 
 /* ---------------------------------------------------------------------- */
@@ -264,7 +364,11 @@ void PairSymmetrixMACEFoundation<Precision>::settings(int narg, char **arg)
 
   if (mode == "no_domain_decomposition" and comm->nprocs != 1)
     error->all(FLERR, "Cannot use no_domain_decomposition with multiple MPI processes");
+  if (use_metal && (comm->nprocs != 1 || mode == "mpi_message_passing"))
+    error->all(FLERR, "{} requires one MPI process and no_domain_decomposition", force->pair_style);
   exchange = (mode == "mpi_message_passing");
+  if (use_metal && std::string(update->unit_style) != "metal")
+    error->all(FLERR, "{} requires units metal", force->pair_style);
 }
 
 /* ----------------------------------------------------------------------
@@ -281,7 +385,29 @@ void PairSymmetrixMACEFoundation<Precision>::coeff(int narg, char **arg)
                    force->pair_style);
 
   utils::logmesg(lmp, "Loading MACE foundation model from \'{}\' ... ", arg[2]);
-  mace = std::make_unique<MACEFoundation<Precision>>(arg[2], std::string(force->pair_style) + ": ");
+  profile.clear();
+  profile["metal"] = use_metal;
+  profile["precision_bits"] = 8 * sizeof(Precision);
+  try {
+#ifdef SYMMETRIX_METAL
+    metal.reset();
+#endif
+    mace = std::make_unique<MACEFoundation<Precision>>(arg[2], std::string(force->pair_style) + ": ", use_metal);
+#ifdef MACE_FOUNDATION_ACCELERATE
+    profile["accelerate"] = !use_metal;
+#endif
+#ifdef SYMMETRIX_METAL
+    if constexpr (std::is_same_v<Precision, float>) {
+      if (use_metal) {
+        metal = mace_foundation::make_metal(*mace, profile);
+        const char *mode = std::getenv("SYMMETRIX_METAL_GATHER");
+        gather = !mode || std::string(mode) != "0";
+      }
+    }
+#endif
+  } catch (const std::exception &e) {
+    error->one(FLERR, "{}: {}", force->pair_style, e.what());
+  }
   utils::logmesg(lmp, "success\n");
 
   mace_types.assign(narg-3, -1);

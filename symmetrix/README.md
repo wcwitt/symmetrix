@@ -1,5 +1,7 @@
 # `symmetrix`
 
+For Apple Silicon, use the [Mac build and ASE guide](../docs/apple-metal.md).
+
 To build the `symmetrix` Python package:
 
 ```
@@ -73,6 +75,9 @@ for additional details.
 
 ### Foundation-model calculators (experimental)
 
+For Apple GPUs, choose `device="metal", dtype="float32"` on any of the three
+[supported calculator families](../docs/apple-metal.md#supported-models).
+
 For the models of `pair_style symmetrix/mace/foundation` (see [pair_symmetrix](../pair_symmetrix/README.md)),
 ```
 from symmetrix.experimental import MACEFoundation
@@ -97,6 +102,6 @@ atoms.info.update(charge=-1, spin=1)                       # total charge and sp
 with the arithmetic of the CPU and GPU pair styles respectively and the electrostatics of their `direct` option: k-space
 sums over the model's k-vectors, which is what PyTorch computes. The cell must be periodic in all three directions
 (box molecules), and the cost of the sums grows with the number of atoms times the cell volume. `charge` and `spin`
-arguments set the values used when `atoms.info` has none. The GPU evaluator needs a build that found CUDA (Kokkos is not
+arguments set the values used when `atoms.info` has none. The CUDA evaluator needs a build that found CUDA (Kokkos is not
 needed) and supports the tensor products of MACE-POLAR-1 only.
 `test/test_mace_polar.py` compares both with PyTorch for the model in `$SYMMETRIX_POLAR_MODEL`.
